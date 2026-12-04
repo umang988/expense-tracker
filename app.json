@@ -39,6 +39,16 @@
     "scheme": "expensetracker",
     "experiments": {
       "typedRoutes": false
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "63fcf136-4e03-49d4-a076-b47cf0e00c77"
+      }
     }
   }
 }
