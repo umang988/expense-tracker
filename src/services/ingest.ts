@@ -1,0 +1,117 @@
+import {
+  findNearDuplicate,
+  getDb,
+  getSetting,
+  splitLast4,
+  matchEmi,
+  refExists,
+  saveAccount,
+  saveTransaction,
+  updateAccountBalanceSnapshot,
+} from '../db/database';
+import type { Account, TxnSource } from '../types';
+import { hash } from '../utils/format';
+import { isLikelyBankSender, parseMessage, type ParsedTxn } from './parser';
+
+export interface IncomingMessage {
+  sender: string;
+  body: string;
+  date: number;
+  source: Exclude<TxnSource, 'manual'>;
+  /** Stable id from the source (Gmail message id). SMS use a content hash instead. */
+  sourceId?: string;
+}
+
+export function refIdFor(msg: IncomingMessage): string {
+  if (msg.source === 'email' && msg.sourceId) return `email:${msg.sourceId}`;
+  // Content hash so the same SMS seen live and later in the inbox maps to one key.
+  const sender = msg.sender.replace(/^[A-Z]{2}-/i, '').replace(/-[A-Z]$/i, '').toUpperCase();
+  return `sms:${sender}:${hash(msg.body.replace(/\s+/g, ' ').trim())}`;
+}
+
+async function resolveAccount(p: ParsedTxn): Promise<number | null> {
+  const db = await getDb();
+  const accounts = await db.getAllAsync<Account>('SELECT * FROM accounts WHERE archived = 0');
+
+  if (p.last4) {
+    const byLast4 = accounts.filter((a) => splitLast4(a.last4).includes(p.last4!));
+    if (byLast4.length === 1) return byLast4[0].id;
+    if (byLast4.length > 1) {
+      const narrowed = byLast4.find((a) => (p.isCreditCard ? a.type === 'credit_card' : a.type !== 'credit_card'));
+      return (narrowed ?? byLast4[0]).id;
+    }
+  }
+
+  if (p.bank) {
+    const wantType = p.isCreditCard ? 'credit_card' : 'bank';
+    const sameBank = accounts.filter((a) => a.bank === p.bank && a.type === wantType);
+    // Only guess when there's exactly one candidate, otherwise leave it for the user.
+    if (sameBank.length === 1 && !p.last4) return sameBank[0].id;
+  }
+
+  const autoCreate = (await getSetting('autoCreateAccounts')) !== '0';
+  if (autoCreate && p.bank && p.last4) {
+    const type = p.isCreditCard ? 'credit_card' : 'bank';
+    return saveAccount({
+      name: `${p.bank} ${type === 'credit_card' ? 'Card' : 'A/c'} ••${p.last4}`,
+      type,
+      bank: p.bank,
+      last4: p.last4,
+      color: null,
+      opening_balance: 0,
+      credit_limit: null,
+      billing_day: null,
+      due_day: null,
+    });
+  }
+  return null;
+}
+
+/** Parse one message and store it as a transaction. Returns true when something new was added. */
+export async function ingestMessage(msg: IncomingMessage): Promise<boolean> {
+  if (msg.source === 'sms' && !isLikelyBankSender(msg.sender)) return false;
+  const refId = refIdFor(msg);
+  if (await refExists(refId)) return false;
+
+  const p = parseMessage(msg.body, msg.sender);
+  if (!p) return false;
+
+  const accountId = await resolveAccount(p);
+
+  if (await findNearDuplicate(p.amount, p.direction, accountId, msg.date, msg.source)) return false;
+
+  const emiId = p.direction === 'debit' && (p.category === 'EMI' || p.mode === 'Auto-debit') ? await matchEmi(p.amount) : null;
+
+  await saveTransaction({
+    account_id: accountId,
+    amount: p.amount,
+    direction: p.direction,
+    category: emiId ? 'EMI' : p.category,
+    mode: p.mode,
+    merchant: p.merchant,
+    remark: null,
+    date: msg.date,
+    source: msg.source,
+    ref_id: refId,
+    raw: msg.body.slice(0, 2000),
+    emi_id: emiId,
+    excluded: p.excluded ? 1 : 0,
+  });
+
+  if (accountId && p.balance != null) await updateAccountBalanceSnapshot(accountId, p.balance, msg.date);
+  return true;
+}
+
+export async function ingestMany(msgs: IncomingMessage[]): Promise<number> {
+  // Oldest first, so balance snapshots and auto-created accounts follow real order.
+  const sorted = [...msgs].sort((a, b) => a.date - b.date);
+  let added = 0;
+  for (const m of sorted) {
+    try {
+      if (await ingestMessage(m)) added++;
+    } catch (e) {
+      console.warn('ingest failed', e);
+    }
+  }
+  return added;
+}
