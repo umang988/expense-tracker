@@ -1,13 +1,19 @@
 import '../services/background'; // registers the background task definition at startup
 import { DarkTheme, DefaultTheme, Stack, ThemeProvider } from 'expo-router';
+import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
 import { useEffect, useMemo } from 'react';
 import { AppState, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
+import { LockGate } from '../components/LockGate';
 import { SnackbarHost, snack } from '../components/Snackbar';
 import { hasSmsPermission, listenForSms } from '../services/smsSync';
 import { syncAll } from '../services/sync';
 import { AppThemeProvider, useAppTheme } from '../theme';
+
+// The brand screen in LockGate takes over from the splash once it has drawn
+SplashScreen.preventAutoHideAsync();
+SplashScreen.setOptions({ duration: 300, fade: true });
 
 function useAutoSync() {
   useEffect(() => {
@@ -76,7 +82,9 @@ export default function RootLayout() {
   return (
     <SafeAreaProvider>
       <AppThemeProvider>
-        <Navigator />
+        <LockGate>
+          <Navigator />
+        </LockGate>
       </AppThemeProvider>
     </SafeAreaProvider>
   );

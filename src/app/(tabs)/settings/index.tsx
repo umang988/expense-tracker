@@ -6,6 +6,7 @@ import { snack } from '../../../components/Snackbar';
 import { Button, Group, ListItem, Notice, Screen, Section, Segmented, SwitchRow, T } from '../../../components/ui';
 import { GOOGLE_WEB_CLIENT_ID } from '../../../config';
 import { getSetting, setSetting, wipeAll } from '../../../db/database';
+import { authenticate, isLockEnabled, lockSupport, setLockEnabled } from '../../../services/appLock';
 import { setBackgroundSync } from '../../../services/background';
 import { exportCsv, pickBackupFile, setPendingImport } from '../../../services/backup';
 import { connectGmail, disconnectGmail, syncGmail } from '../../../services/gmailSync';
@@ -22,6 +23,8 @@ async function readState() {
     lastGmail: Number(await getSetting('lastGmailSync')) || null,
     bg: (await getSetting('bgSync')) === '1',
     autoCreate: (await getSetting('autoCreateAccounts')) !== '0',
+    lock: await isLockEnabled(),
+    lockSupport: await lockSupport(),
   };
 }
 
@@ -105,6 +108,18 @@ export default function Settings() {
     await setSetting('autoCreateAccounts', v ? '1' : '0');
   };
 
+  // Changing the lock either way needs the owner, so an unlocked phone can't switch it off
+  const toggleLock = async (v: boolean) => {
+    const r = await authenticate(v ? 'Confirm to turn on app lock' : 'Confirm to turn off app lock');
+    if (!r.ok) {
+      if (!r.cancelled) snack(r.message);
+      return;
+    }
+    await setLockEnabled(v);
+    setSt((s) => (s ? { ...s, lock: v } : s));
+    snack(v ? 'App lock is on' : 'App lock is off');
+  };
+
   const startImport = async () => {
     try {
       const text = await pickBackupFile();
@@ -177,6 +192,24 @@ export default function Settings() {
             { label: 'Dark', value: 'dark' },
           ]}
         />
+      </Section>
+
+      <Section
+        title="Security"
+        footer={
+          st && !st.lockSupport.available
+            ? 'Set up a fingerprint, PIN, pattern or password in your phone settings to use app lock.'
+            : 'Asks again when you come back after 30 seconds away. Your fingerprint is used first, with your phone PIN as a backup.'
+        }
+      >
+        <Group divided>
+          <SwitchRow
+            title="App lock"
+            subtitle={st?.lockSupport.biometric ? `Unlock with ${st.lockSupport.method} or screen lock` : 'Unlock with your phone screen lock'}
+            value={!!st?.lock && !!st?.lockSupport.available}
+            onChange={st?.lockSupport.available ? toggleLock : () => snack('No screen lock is set up on this phone')}
+          />
+        </Group>
       </Section>
 
       <Section title="SMS import">

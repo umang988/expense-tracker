@@ -195,6 +195,7 @@ export function Money({
 // ---------------------------------------------------------------- controls
 
 const BUTTON_SIZE = {
+  lg: { minHeight: 56, paddingHorizontal: spacing.xl, fontSize: 16 },
   md: { minHeight: 48, paddingHorizontal: spacing.xl, fontSize: 15 },
   sm: { minHeight: 36, paddingHorizontal: spacing.lg, fontSize: 14 },
 } as const;
@@ -523,10 +524,10 @@ export function Fab({ onPress, icon = 'add', label }: { onPress: () => void; ico
         onPress={onPress}
         accessibilityRole="button"
         accessibilityLabel={label}
-        android_ripple={{ color: 'rgba(255,255,255,0.25)' }}
-        style={{ width: 56, height: 56, borderRadius: radius.lg, overflow: 'hidden', backgroundColor: c.primary, alignItems: 'center', justifyContent: 'center' }}
+        android_ripple={{ color: 'rgba(43,26,0,0.16)' }}
+        style={{ width: 56, height: 56, borderRadius: radius.lg, overflow: 'hidden', backgroundColor: c.accent, alignItems: 'center', justifyContent: 'center' }}
       >
-        <Ionicons name={icon} size={26} color={c.onPrimary} />
+        <Ionicons name={icon} size={26} color={c.onAccent} />
       </Pressable>
     </View>
   );

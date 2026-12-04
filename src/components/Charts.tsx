@@ -5,7 +5,7 @@ import { compactMoney, money } from '../utils/format';
 import { T } from './ui';
 
 /**
- * Single-series columns (spend per month). One hue; the selected column is emphasised and its
+ * Single-series columns (spend per month). One hue; the selected column takes the accent and its
  * exact value is read out above the plot. Tap is the mobile stand-in for hover.
  */
 export function ColumnChart({ data, height = 132 }: { data: { label: string; value: number }[]; height?: number }) {
@@ -35,7 +35,7 @@ export function ColumnChart({ data, height = 132 }: { data: { label: string; val
             <View
               style={{
                 height: Math.max(2, (d.value / max) * (height - 4)),
-                backgroundColor: i === sel ? c.chart : c.chartMuted,
+                backgroundColor: i === sel ? c.accent : c.chartMuted,
                 borderTopLeftRadius: 4,
                 borderTopRightRadius: 4,
               }}
@@ -54,14 +54,18 @@ export function ColumnChart({ data, height = 132 }: { data: { label: string; val
   );
 }
 
-/** Horizontal bars, each named and valued in text (identity is never colour-only). */
+/**
+ * Horizontal bars, each named and valued in text (identity is never colour-only).
+ * The largest bar takes the accent: where most of the money went.
+ */
 export function BarList({ data, onPress }: { data: { label: string; value: number }[]; onPress?: (label: string) => void }) {
   const { c } = useAppTheme();
   const max = Math.max(1, ...data.map((d) => d.value));
   const total = data.reduce((s, d) => s + d.value, 0) || 1;
+  const top = data.reduce((best, d, i) => (d.value > data[best].value ? i : best), 0);
   return (
     <View style={{ gap: spacing.xs }}>
-      {data.map((d) => (
+      {data.map((d, i) => (
         <Pressable
           key={d.label}
           onPress={() => onPress?.(d.label)}
@@ -80,7 +84,7 @@ export function BarList({ data, onPress }: { data: { label: string; value: numbe
             </T>
           </View>
           <View style={{ height: 6, borderRadius: radius.full, backgroundColor: c.surfaceAlt }}>
-            <View style={{ width: `${(d.value / max) * 100}%`, height: '100%', borderRadius: radius.full, backgroundColor: c.chart }} />
+            <View style={{ width: `${(d.value / max) * 100}%`, height: '100%', borderRadius: radius.full, backgroundColor: i === top ? c.accent : c.chart }} />
           </View>
         </Pressable>
       ))}

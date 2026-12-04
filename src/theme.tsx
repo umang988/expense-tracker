@@ -7,6 +7,9 @@ import { getSetting, setSetting } from './db/database';
  *
  * Royal violet carries actions, selection and charts. Red and green mean money out and money in,
  * and nothing else, so an amount's colour always tells you which way the money went.
+ *
+ * Marigold is the one accent: violet's complement, used sparingly for the thing to look at first
+ * (the add button, the highlighted chart value). It is a fill colour, never text on a light surface.
  */
 
 export type ThemeMode = 'system' | 'light' | 'dark';
@@ -24,6 +27,10 @@ const light = {
   primaryContainer: '#E6E1FF',
   onPrimary: '#FFFFFF',
   onPrimaryContainer: '#22155E',
+  accent: '#F2A31B',
+  onAccent: '#2B1A00',
+  accentContainer: '#FFEBC7',
+  onAccentContainer: '#4A3000',
   debit: '#B3261E',
   credit: '#1E7B45',
   warning: '#8F5F00',
@@ -49,6 +56,10 @@ const dark: typeof light = {
   primaryContainer: '#342C6E',
   onPrimary: '#24166B',
   onPrimaryContainer: '#E6E0FF',
+  accent: '#FFBE4D',
+  onAccent: '#2B1A00',
+  accentContainer: '#4D3608',
+  onAccentContainer: '#FFE2AE',
   debit: '#FFB0A8',
   credit: '#7FD9A0',
   warning: '#E8B84A',
