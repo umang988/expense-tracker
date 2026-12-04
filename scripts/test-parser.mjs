@@ -21,6 +21,12 @@ const cases = [
     { amount: 899, direction: 'debit', bank: 'HDFC Bank', last4: '4455', isCreditCard: true }],
   ['JM-SBIINB', 'Dear Customer, your a/c no. XXXXXXXX3456 is credited by Rs.25.00 on 30Nov26 towards interest. -SBI',
     { amount: 25, direction: 'credit', category: 'Interest' }],
+  ['VM-HDFCBK', 'Rs.1,200.00 spent on HDFC Bank Debit Card XX9012 at DMART on 07-12-26. Avl Bal: Rs.20,000.00',
+    { amount: 1200, direction: 'debit', bank: 'HDFC Bank', last4: '9012', isDebitCard: true, isCreditCard: false, balance: 20000 }],
+  ['AD-SBIINB', 'Your SBI Debit Card ending 3344 used for Rs 650 at SWIGGY on 07Dec26. Not you? Call 1800111109',
+    { amount: 650, direction: 'debit', bank: 'SBI', last4: '3344', isDebitCard: true, isCreditCard: false }],
+  ['AD-SBICRD', 'Rs.2,499.00 spent on your SBI Credit Card ending 5678 at AMAZON on 12/11/26.',
+    { isDebitCard: false, isCreditCard: true }],
   // Must be rejected
   ['VM-HDFCBK', '123456 is the OTP for txn of INR 2000.00 at AMAZON on HDFC Bank card ending 1234. Valid till 10:20. Do not share OTP.', null],
   ['AD-SBICRD', 'Your SBI Card statement is generated. Total amount due Rs 12,000, minimum amount due Rs 600, due date 20-Dec-26.', null],

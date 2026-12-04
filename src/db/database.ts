@@ -204,6 +204,14 @@ export async function mergeAccount(fromId: number, intoId: number) {
   });
 }
 
+/** Add another number (e.g. a linked debit card's last 4) to an account so future alerts match it. */
+export async function addAccountNumber(id: number, last4: string) {
+  const db = await getDb();
+  const acc = await getAccount(id);
+  const numbers = [...new Set(splitLast4(acc?.last4).concat(last4))].join(',');
+  await db.runAsync('UPDATE accounts SET last4 = ? WHERE id = ?', numbers, id);
+}
+
 export async function updateAccountBalanceSnapshot(id: number, balance: number, at: number) {
   const db = await getDb();
   await db.runAsync(

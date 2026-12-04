@@ -1,4 +1,5 @@
 import {
+  addAccountNumber,
   findNearDuplicate,
   getDb,
   getSetting,
@@ -40,6 +41,19 @@ async function resolveAccount(p: ParsedTxn): Promise<number | null> {
       const narrowed = byLast4.find((a) => (p.isCreditCard ? a.type === 'credit_card' : a.type !== 'credit_card'));
       return (narrowed ?? byLast4[0]).id;
     }
+  }
+
+  // A debit card has its own number, different from the account it draws from. Link it to the
+  // bank's account and remember the card number there, so later card alerts match directly.
+  if (p.isDebitCard && p.last4 && p.bank) {
+    const bankAccounts = accounts.filter((a) => a.bank === p.bank && a.type === 'bank');
+    if (bankAccounts.length === 1) {
+      await addAccountNumber(bankAccounts[0].id, p.last4);
+      return bankAccounts[0].id;
+    }
+    // Several accounts at this bank: we can't tell which one the card belongs to. Leave it
+    // unassigned instead of inventing a new account; once the user merges or edits, it sticks.
+    if (bankAccounts.length > 1) return null;
   }
 
   if (p.bank) {

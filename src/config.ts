@@ -4,7 +4,7 @@
  * You must ALSO create an *Android* OAuth client in the same project with this app's
  * package name and your signing certificate SHA-1, or sign-in fails with DEVELOPER_ERROR.
  */
-export const GOOGLE_WEB_CLIENT_ID = '';
+export const GOOGLE_WEB_CLIENT_ID = '810141694585-pvksvtkngjdekmkt6oetjj2sf98g2o5t.apps.googleusercontent.com';
 
 export const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 

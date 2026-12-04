@@ -12,6 +12,8 @@ export interface ParsedTxn {
   last4: string | null;
   bank: string | null;
   isCreditCard: boolean;
+  /** The last4 belongs to a debit card, which is linked to a bank account with a different number. */
+  isDebitCard: boolean;
   merchant: string | null;
   mode: string | null;
   category: string;
@@ -218,7 +220,8 @@ export function parseMessage(rawText: string, sender = ''): ParsedTxn | null {
   // "Payment of Rs X received towards your card" is money coming INTO the card account.
   if (/\bpayment\b.{0,40}\b(received|credited)\b|thank you for (the |your )?payment/i.test(text)) direction = 'credit';
 
-  const isCreditCard = /credit card|\bcc\b|creditcard/i.test(text) && !/debit card/i.test(text);
+  const isDebitCard = /debit ?card|\b(visa|rupay|mastercard) debit\b/i.test(text);
+  const isCreditCard = !isDebitCard && /credit card|\bcc\b|creditcard/i.test(text);
   const category = guessCategory(text, direction);
   const merchant = findMerchant(text, direction);
 
@@ -228,6 +231,7 @@ export function parseMessage(rawText: string, sender = ''): ParsedTxn | null {
     last4: findLast4(text),
     bank: detectBank(sender, text),
     isCreditCard,
+    isDebitCard,
     merchant,
     mode: detectMode(text),
     category,
