@@ -280,6 +280,14 @@ export function guessCategory(text: string, direction: Direction): string {
   return direction === 'credit' ? 'Income' : 'Other';
 }
 
+/**
+ * Debit card alerts. Some banks never say "debit card": HDFC writes "HDFC Bank Card 4922 ...
+ * SMS BLOCK DC 4922" (and "BLOCK CC" for credit cards), so "DC" alone counts too.
+ */
+export function mentionsDebitCard(text: string): boolean {
+  return /debit ?card|\bdc\b|\b(visa|rupay|mastercard) debit\b/i.test(text);
+}
+
 export function parseMessage(rawText: string, sender = '', opts: ParseOptions = {}): ParsedTxn | null {
   const text = rawText.replace(/\s+/g, ' ').trim();
   if (text.length < 15) return null;
@@ -312,7 +320,7 @@ export function parseMessage(rawText: string, sender = '', opts: ParseOptions = 
   // "Payment of Rs X received towards your card" is money coming INTO the card account.
   if (/\bpayment\b.{0,40}\b(received|credited)\b|thank you for (the |your )?payment/i.test(text)) direction = 'credit';
 
-  const isDebitCard = /debit ?card|\b(visa|rupay|mastercard) debit\b/i.test(text);
+  const isDebitCard = mentionsDebitCard(text);
   const isCreditCard = !isDebitCard && /credit card|\bcc\b|creditcard/i.test(text);
   const category = guessCategory(text, direction);
   const merchant = findMerchant(text, direction);

@@ -27,6 +27,11 @@ const cases = [
     { amount: 650, direction: 'debit', bank: 'SBI', last4: '3344', isDebitCard: true, isCreditCard: false }],
   ['AD-SBICRD', 'Rs.2,499.00 spent on your SBI Credit Card ending 5678 at AMAZON on 12/11/26.',
     { isDebitCard: false, isCreditCard: true }],
+  // HDFC never says "debit card": only "BLOCK DC" vs "BLOCK CC" tells them apart.
+  ['VM-HDFCBK-S', 'Spent Rs.450 On HDFC Bank Card 4922 At SWIGGY On 2026-12-01:13:05:22. Not You? To Block+Reissue Call 18002586161/SMS BLOCK DC 4922 to 7308080808',
+    { amount: 450, direction: 'debit', bank: 'HDFC Bank', last4: '4922', isDebitCard: true, isCreditCard: false }],
+  ['VM-HDFCBK-S', 'Spent Rs.1,299 On HDFC Bank Card 5831 At AMAZON On 2026-12-02:20:11:09. Not You? To Block+Reissue Call 18002586161/SMS BLOCK CC 5831 to 7308080808',
+    { amount: 1299, direction: 'debit', bank: 'HDFC Bank', last4: '5831', isDebitCard: false, isCreditCard: true }],
   // Payment app: only the user's own UPI ID counts, never the shop's / other person's
   ['VM-HDFCBK-S', 'Sent Rs.500.00 From HDFC Bank A/C x1234 To swiggy@ybl On 01/12/26 Ref 433512345678',
     { merchant: 'swiggy@ybl', app: null }],

@@ -18,7 +18,14 @@ import {
 } from '../db/database';
 import type { Account, TxnSource } from '../types';
 import { hash } from '../utils/format';
-import { appForEmailSender, isLikelyBankSender, parseLenderReceipt, parseMessage, type ParsedTxn } from './parser';
+import {
+  appForEmailSender,
+  isLikelyBankSender,
+  mentionsDebitCard,
+  parseLenderReceipt,
+  parseMessage,
+  type ParsedTxn,
+} from './parser';
 
 export interface IncomingMessage {
   sender: string;
@@ -92,8 +99,19 @@ export async function getMyVpas(): Promise<string[]> {
   return ((await getSetting('myUpiIds')) ?? '').split(/[\s,;]+/).filter((v) => v.includes('@'));
 }
 
+// SMS sync, Gmail sync, the live SMS listener and the background task can all run at once.
+// Ingesting two messages in parallel lets both see "no account ••1234" and both create one, so
+// messages go through strictly one at a time.
+let queue: Promise<unknown> = Promise.resolve();
+
 /** Parse one message and store it as a transaction. Returns true when something new was added. */
-export async function ingestMessage(msg: IncomingMessage): Promise<boolean> {
+export function ingestMessage(msg: IncomingMessage): Promise<boolean> {
+  const run = queue.then(() => ingestOne(msg));
+  queue = run.catch(() => {});
+  return run;
+}
+
+async function ingestOne(msg: IncomingMessage): Promise<boolean> {
   if (msg.source === 'sms' && !isLikelyBankSender(msg.sender)) return false;
   const refId = refIdFor(msg);
   if (await refExists(refId)) return false;
@@ -160,8 +178,10 @@ export async function ingestMessage(msg: IncomingMessage): Promise<boolean> {
 }
 
 export async function ingestMany(msgs: IncomingMessage[]): Promise<number> {
-  // Oldest first, so balance snapshots and auto-created accounts follow real order.
-  const sorted = [...msgs].sort((a, b) => a.date - b.date);
+  // Oldest first, so balance snapshots and auto-created accounts follow real order. Debit card
+  // alerts go after the rest: they can only join their bank account once that account exists.
+  const card = (m: IncomingMessage) => (mentionsDebitCard(m.body) ? 1 : 0);
+  const sorted = [...msgs].sort((a, b) => card(a) - card(b) || a.date - b.date);
   let added = 0;
   for (const m of sorted) {
     try {
