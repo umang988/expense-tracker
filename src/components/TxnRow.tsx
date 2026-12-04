@@ -25,7 +25,7 @@ export function TxnRow({ t, icon }: { t: TxnWithAccount; icon?: string | null })
     <TxnRowView
       id={t.id}
       title={t.merchant || t.remark || t.category}
-      detail={t.merchant ? `${t.category}, ${t.account_name ?? 'no account'}` : t.account_name ?? 'No account'}
+      detail={[t.merchant ? `${t.category}, ${t.account_name ?? 'no account'}` : t.account_name ?? 'No account', t.app].filter(Boolean).join(' · ')}
       amount={t.amount}
       direction={t.direction}
       excluded={!!t.excluded}

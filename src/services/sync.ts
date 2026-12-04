@@ -1,6 +1,7 @@
 import { useCallback, useState } from 'react';
 import { getSetting } from '../db/database';
 import { syncGmail } from './gmailSync';
+import { processAppNotifications } from './paymentApps';
 import { syncSms } from './smsSync';
 
 let running: Promise<number> | null = null;
@@ -10,6 +11,12 @@ export function syncAll(): Promise<number> {
   if (!running) {
     running = (async () => {
       let added = 0;
+      // Payment-app notifications first, so new bank alerts find their app hints waiting.
+      try {
+        await processAppNotifications();
+      } catch (e) {
+        console.warn('app notifications failed', e);
+      }
       try {
         added += await syncSms();
       } catch (e) {

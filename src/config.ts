@@ -8,6 +8,11 @@ export const GOOGLE_WEB_CLIENT_ID = '810141694585-pvksvtkngjdekmkt6oetjj2sf98g2o
 
 export const GMAIL_SCOPE = 'https://www.googleapis.com/auth/gmail.readonly';
 
-/** Gmail search used to find transaction alerts. Tweak if your bank's emails are missed. */
+/**
+ * Gmail search used to find transaction alerts. Tweak if your bank's emails are missed.
+ * The from: senders are payment apps: their receipts only tag the bank's transaction with the app.
+ */
 export const GMAIL_QUERY =
-  '(debited OR credited OR spent OR "transaction alert" OR "txn" OR "payment received" OR withdrawn OR "has been used") -category:promotions -category:social';
+  '(debited OR credited OR spent OR "transaction alert" OR "txn" OR "payment received" OR withdrawn OR "has been used"' +
+  ' OR from:paytm.com OR from:phonepe.com OR from:cred.club OR from:amazonpay.in OR from:mobikwik.com)' +
+  ' -category:promotions -category:social';

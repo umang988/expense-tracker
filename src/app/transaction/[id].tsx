@@ -4,19 +4,21 @@ import { View } from 'react-native';
 import { AccountFilter } from '../../components/AccountFilter';
 import { DateField } from '../../components/DateField';
 import { snack } from '../../components/Snackbar';
-import { Button, ChipRow, Field, Group, HeaderButton, Input, Screen, Section, Segmented, SwitchRow, T } from '../../components/ui';
+import { Button, ChipRow, Field, Group, HeaderButton, Input, Row, Screen, Section, Segmented, SwitchRow, T } from '../../components/ui';
 import {
   deleteTransaction,
   getTransaction,
   listAccounts,
   listCategories,
   listEmis,
+  listTxnSources,
   restoreTransaction,
   saveTransaction,
 } from '../../db/database';
+import { appChoices } from '../../services/paymentApps';
 import { emitDataChanged } from '../../store/events';
 import { spacing, useAppTheme } from '../../theme';
-import { PAYMENT_MODES, type Account, type Category, type Direction, type Emi, type Transaction } from '../../types';
+import { PAYMENT_MODES, type Account, type Category, type Direction, type Emi, type Transaction, type TxnMessage } from '../../types';
 import { fmtDateTime, money, parseAmount } from '../../utils/format';
 
 export default function TransactionForm() {
@@ -35,27 +37,33 @@ export default function TransactionForm() {
   const [category, setCategory] = useState('Other');
   const [mode, setMode] = useState<string | null>(null);
   const [merchant, setMerchant] = useState('');
+  const [app, setApp] = useState<string | null>(null);
+  const [apps, setApps] = useState<string[]>([]);
   const [remark, setRemark] = useState('');
   const [date, setDate] = useState(() => Date.now());
   const [excluded, setExcluded] = useState(false);
   const [emiId, setEmiId] = useState<number | null>(null);
   const [saving, setSaving] = useState(false);
+  const [messages, setMessages] = useState<TxnMessage[]>([]);
 
   useEffect(() => {
     (async () => {
       setAccounts(await listAccounts());
       setCategories(await listCategories());
       setEmis((await listEmis()).filter((e) => e.active));
+      setApps(await appChoices());
       if (!isNew) {
         const t = await getTransaction(Number(id));
         if (!t) return;
         setExisting(t);
+        setMessages(await listTxnSources(t.id));
         setAmount(String(t.amount));
         setDirection(t.direction);
         setAccountId(t.account_id);
         setCategory(t.category);
         setMode(t.mode);
         setMerchant(t.merchant ?? '');
+        setApp(t.app);
         setRemark(t.remark ?? '');
         setDate(t.date);
         setExcluded(!!t.excluded);
@@ -85,6 +93,7 @@ export default function TransactionForm() {
           category,
           mode,
           merchant: merchant.trim() || null,
+          app,
           remark: remark.trim() || null,
           date,
           source: existing?.source ?? 'manual',
@@ -178,6 +187,17 @@ export default function TransactionForm() {
         <ChipRow<string | null> scroll={false} value={mode} onChange={(v) => setMode(v === mode ? null : v)} options={PAYMENT_MODES.map((m) => ({ label: m, value: m }))} />
       </Section>
 
+      {mode === 'UPI' || app ? (
+        <Section title={direction === 'debit' ? 'Paid using' : 'Received in'}>
+          <ChipRow<string | null>
+            scroll={false}
+            value={app}
+            onChange={(v) => setApp(v === app ? null : v)}
+            options={(app && !apps.includes(app) ? [...apps, app] : apps).map((a) => ({ label: a, value: a }))}
+          />
+        </Section>
+      ) : null}
+
       {direction === 'debit' && emis.length ? (
         <Section title="Part of an EMI?">
           <ChipRow<number | null>
@@ -205,7 +225,32 @@ export default function TransactionForm() {
         />
       </Group>
 
-      {existing?.raw ? (
+      {messages.length ? (
+        <Section
+          title={messages.length === 1 ? 'Original message' : `${messages.length} messages for this payment`}
+          footer={messages.length > 1 ? 'Counted once. These are the alerts, receipts and notifications that reported it.' : undefined}
+        >
+          <Group divided>
+            {messages.map((m) => (
+              <View key={m.ref} style={{ paddingVertical: spacing.md, gap: spacing.xs }}>
+                <Row gap={spacing.sm} style={{ justifyContent: 'space-between' }}>
+                  <T variant="section" style={{ flexShrink: 1 }} numberOfLines={1}>
+                    {CHANNEL_LABEL[m.channel]}
+                    {m.sender ? ` · ${m.sender}` : ''}
+                  </T>
+                  <T variant="caption">{ROLE_LABEL[m.role]}</T>
+                </Row>
+                <T variant="caption">{fmtDateTime(m.date)}</T>
+                {m.raw ? (
+                  <T variant="subhead" selectable>
+                    {m.raw}
+                  </T>
+                ) : null}
+              </View>
+            ))}
+          </Group>
+        </Section>
+      ) : existing?.raw ? (
         <Section title={existing.source === 'sms' ? 'Original SMS' : 'Original email'}>
           <Group>
             <T variant="caption">{fmtDateTime(existing.date)}</T>
@@ -220,3 +265,12 @@ export default function TransactionForm() {
     </Screen>
   );
 }
+
+const CHANNEL_LABEL: Record<TxnMessage['channel'], string> = { sms: 'SMS', email: 'Email', notification: 'Notification' };
+
+const ROLE_LABEL: Record<TxnMessage['role'], string> = {
+  record: 'Recorded from',
+  copy: 'Same alert',
+  app: 'Payment app',
+  receipt: 'Payee receipt',
+};

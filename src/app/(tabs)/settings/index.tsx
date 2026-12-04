@@ -1,14 +1,22 @@
 import { Ionicons } from '@expo/vector-icons';
 import { router } from 'expo-router';
 import { useCallback, useEffect, useState } from 'react';
-import { Alert, Linking, View } from 'react-native';
+import { Alert, AppState, Linking, View } from 'react-native';
 import { snack } from '../../../components/Snackbar';
-import { Button, Group, ListItem, Notice, Screen, Section, Segmented, SwitchRow, T } from '../../../components/ui';
+import { Button, Field, Group, Input, ListItem, Notice, Screen, Section, Segmented, SwitchRow, T } from '../../../components/ui';
 import { GOOGLE_WEB_CLIENT_ID } from '../../../config';
 import { getSetting, setSetting, wipeAll } from '../../../db/database';
 import { authenticate, isLockEnabled, lockSupport, setLockEnabled } from '../../../services/appLock';
 import { setBackgroundSync } from '../../../services/background';
 import { exportCsv, pickBackupFile, setPendingImport } from '../../../services/backup';
+import {
+  detectAppsInPastTransactions,
+  getInstalledUpiApps,
+  hasNotificationAccess,
+  isPaymentAppsSupported,
+  openNotificationAccess,
+  processAppNotifications,
+} from '../../../services/paymentApps';
 import { connectGmail, disconnectGmail, syncGmail } from '../../../services/gmailSync';
 import { hasSmsPermission, isSmsSupported, listenForSms, requestSmsPermission, syncSms } from '../../../services/smsSync';
 import { emitDataChanged } from '../../../store/events';
@@ -25,6 +33,9 @@ async function readState() {
     autoCreate: (await getSetting('autoCreateAccounts')) !== '0',
     lock: await isLockEnabled(),
     lockSupport: await lockSupport(),
+    notifAccess: hasNotificationAccess(),
+    upiApps: (await getInstalledUpiApps(true)).map((a) => a.name),
+    myUpiIds: (await getSetting('myUpiIds')) ?? '',
   };
 }
 
@@ -38,11 +49,23 @@ export default function Settings() {
   const [busy, setBusy] = useState<string | null>(null);
   const [smsStatus, setSmsStatus] = useState<Status>(null);
   const [gmailStatus, setGmailStatus] = useState<Status>(null);
+  const [appsStatus, setAppsStatus] = useState<Status>(null);
+  const [upiIds, setUpiIds] = useState('');
 
   const refresh = useCallback(() => {
-    readState().then(setSt);
+    readState().then((s) => {
+      setSt(s);
+      setUpiIds(s.myUpiIds);
+    });
   }, []);
   useEffect(refresh, [refresh]);
+  // Notification access is granted in system settings: re-check when the user comes back.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', (s) => {
+      if (s === 'active') refresh();
+    });
+    return () => sub.remove();
+  }, [refresh]);
 
   /** Runs an action, showing its outcome inline in the section it belongs to. */
   const run = async (label: string, setStatus: (s: Status) => void, fn: () => Promise<string | null>) => {
@@ -90,6 +113,23 @@ export default function Settings() {
     run('gmailSync', setGmailStatus, async () => {
       const n = await syncGmail();
       return n ? `Imported ${plural(n)}.` : 'No new transactions.';
+    });
+
+  const saveUpiIds = () =>
+    run('upiIds', setAppsStatus, async () => {
+      const clean = upiIds.split(/[\s,;]+/).filter((v) => v.includes('@')).join(', ');
+      if (clean === (st?.myUpiIds ?? '')) return null;
+      await setSetting('myUpiIds', clean || null);
+      setUpiIds(clean);
+      const n = await detectAppsInPastTransactions();
+      return n ? `Saved. Found the app for ${plural(n)}.` : 'Saved.';
+    });
+
+  const findPastApps = () =>
+    run('pastApps', setAppsStatus, async () => {
+      await processAppNotifications();
+      const n = await detectAppsInPastTransactions();
+      return n ? `Found the app for ${plural(n)}.` : 'No more apps found in past alerts.';
     });
 
   const toggleBg = async (v: boolean) => {
@@ -252,6 +292,53 @@ export default function Settings() {
         </Group>
       </Section>
 
+      <Section
+        title="Payment apps"
+        footer="Shows which app (Google Pay, PhonePe, Paytm...) made each UPI payment. Only notifications from UPI apps that mention an amount are read, and they never leave this phone."
+      >
+        <Group>
+          {!isPaymentAppsSupported ? (
+            <Notice icon="alert-circle-outline">
+              {process.env.EXPO_OS === 'ios'
+                ? "iPhone doesn't let apps see other apps' notifications. You can still pick the app on each transaction."
+                : 'Finding payment apps needs the installed app build, not Expo Go.'}
+            </Notice>
+          ) : (
+            <>
+              <T variant="subhead">
+                {st?.upiApps.length ? `UPI apps on this phone: ${st.upiApps.join(', ')}.` : 'No UPI apps found on this phone.'}
+              </T>
+              {st?.notifAccess ? (
+                <Row2 icon="checkmark-circle" color={c.credit} text="Reading payment notifications" />
+              ) : (
+                <>
+                  <T variant="subhead">
+                    Allow notification access so payment notifications like “₹250 paid to Swiggy” tag the bank transaction with the app.
+                  </T>
+                  <Button title="Allow notification access" icon="notifications-outline" onPress={openNotificationAccess} style={{ alignSelf: 'flex-start' }} />
+                  <T variant="caption">
+                    If Android says the setting is restricted: open App info for Expense Tracker, tap ⋮ and choose “Allow restricted settings”, then try again.
+                  </T>
+                </>
+              )}
+            </>
+          )}
+          <Field label="Your UPI IDs" hint="Optional. Some bank alerts mention your UPI ID, which tells which app paid. Separate several with commas.">
+            <Input
+              value={upiIds}
+              onChangeText={setUpiIds}
+              onEndEditing={saveUpiIds}
+              placeholder="98xxxxxx10@ybl, name@okicici"
+              autoCapitalize="none"
+              autoCorrect={false}
+              keyboardType="email-address"
+            />
+          </Field>
+          <Button title="Find apps for past transactions" variant="tonal" icon="search" onPress={findPastApps} loading={busy === 'pastApps'} style={{ alignSelf: 'flex-start' }} />
+          {appsStatus ? <Notice tone={appsStatus.tone} icon={appsStatus.tone === 'error' ? 'alert-circle-outline' : 'checkmark-circle-outline'}>{appsStatus.text}</Notice> : null}
+        </Group>
+      </Section>
+
       <Section title="Automation" footer="Android decides when background checks run, usually every 30 minutes or more.">
         <Group divided>
           <SwitchRow title="Check in the background" subtitle="Look for new SMS and email even when the app is closed" value={!!st?.bg} onChange={toggleBg} />
@@ -269,7 +356,8 @@ export default function Settings() {
             onPress={() => router.push({ pathname: '/backup-password', params: { mode: 'export' } })}
           />
           <ListItem icon="download-outline" title="Restore from backup" subtitle="Merge with this phone, or replace it" onPress={startImport} />
-          <ListItem icon="document-text-outline" title={busy === 'csv' ? 'Preparing CSV…' : 'Export CSV'} subtitle="Unencrypted, for spreadsheets" onPress={csv} />
+          <ListItem icon="receipt-outline" title="Export statement" subtitle="PDF or CSV for a month or any date range" onPress={() => router.push('/statement')} />
+          <ListItem icon="document-text-outline" title={busy === 'csv' ? 'Preparing CSV…' : 'Export CSV'} subtitle="All transactions, unencrypted, for spreadsheets" onPress={csv} />
         </Group>
       </Section>
 

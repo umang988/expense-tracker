@@ -2,6 +2,7 @@ import * as BackgroundTask from 'expo-background-task';
 import * as TaskManager from 'expo-task-manager';
 import { getSetting } from '../db/database';
 import { syncGmail } from './gmailSync';
+import { processAppNotifications } from './paymentApps';
 import { syncSms } from './smsSync';
 
 export const SYNC_TASK = 'expense-sync';
@@ -9,6 +10,7 @@ export const SYNC_TASK = 'expense-sync';
 // Must run at module scope (imported from the root layout) so the OS can wake the task headlessly.
 TaskManager.defineTask(SYNC_TASK, async () => {
   try {
+    await processAppNotifications();
     await syncSms();
     if (await getSetting('gmailEmail')) await syncGmail();
     return BackgroundTask.BackgroundTaskResult.Success;

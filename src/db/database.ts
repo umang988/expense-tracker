@@ -1,8 +1,8 @@
 import * as SQLite from 'expo-sqlite';
-import type { Account, Category, Direction, Emi, Transaction } from '../types';
+import type { Account, Category, Direction, Emi, Transaction, TxnMessage } from '../types';
 
 const DB_NAME = 'expenses.db';
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 3;
 
 export const DEFAULT_CATEGORIES: Omit<Category, 'sort'>[] = [
   { name: 'Food & Dining', icon: 'restaurant', kind: 'expense' },
@@ -28,6 +28,10 @@ export const DEFAULT_CATEGORIES: Omit<Category, 'sort'>[] = [
   { name: 'Transfer', icon: 'swap-horizontal', kind: 'transfer' },
   { name: 'Credit Card Bill', icon: 'card', kind: 'transfer' },
 ];
+
+/** Each imported transaction's own message, for data from before txn_sources (or old backups). */
+const BACKFILL_SOURCES = `INSERT OR IGNORE INTO txn_sources (ref, txn_id, channel, role, raw, date, amount, direction)
+  SELECT ref_id, id, source, 'record', raw, date, amount, direction FROM transactions WHERE ref_id IS NOT NULL AND source != 'manual';`;
 
 let dbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 
@@ -122,7 +126,46 @@ async function migrate(db: SQLite.SQLiteDatabase) {
       await db.runAsync('INSERT OR IGNORE INTO categories (name, icon, kind, sort) VALUES (?, ?, ?, ?)', c.name, c.icon, c.kind, i);
     }
   }
-  // Future migrations: `if (version < 2) { ... }`
+  if (version < 2) {
+    // app_hints: payment-app notifications / receipt emails waiting to tag the matching bank
+    // transaction. They never become transactions themselves, so nothing is counted twice.
+    await db.execAsync(`
+      ALTER TABLE transactions ADD COLUMN app TEXT;
+      CREATE TABLE IF NOT EXISTS app_hints (
+        ref TEXT PRIMARY KEY,
+        app TEXT NOT NULL,
+        amount REAL NOT NULL,
+        direction TEXT NOT NULL,
+        merchant TEXT,
+        date INTEGER NOT NULL,
+        txn_id INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS idx_hint_date ON app_hints(date);
+    `);
+  }
+  if (version < 3) {
+    // txn_sources: every message seen for a transaction (see TxnMessage). No foreign key: a
+    // deleted transaction's rows stay so Undo (same id) finds them again.
+    await db.execAsync(`
+      ALTER TABLE app_hints ADD COLUMN channel TEXT;
+      ALTER TABLE app_hints ADD COLUMN sender TEXT;
+      ALTER TABLE app_hints ADD COLUMN raw TEXT;
+      CREATE TABLE IF NOT EXISTS txn_sources (
+        ref TEXT PRIMARY KEY,
+        txn_id INTEGER,
+        channel TEXT NOT NULL,
+        role TEXT NOT NULL,
+        sender TEXT,
+        raw TEXT,
+        date INTEGER NOT NULL,
+        amount REAL,
+        direction TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_src_txn ON txn_sources(txn_id);
+      ${BACKFILL_SOURCES}
+    `);
+  }
+  // Future migrations: `if (version < 4) { ... }`
   await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -327,8 +370,8 @@ function buildWhere(f: TxnFilter): { sql: string; params: (string | number)[] } 
   if (f.emiId != null) { w.push('t.emi_id = ?'); p.push(f.emiId); }
   if (f.search) {
     const s = `%${f.search}%`;
-    w.push('(t.merchant LIKE ? OR t.remark LIKE ? OR t.category LIKE ? OR t.raw LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)');
-    p.push(s, s, s, s, s);
+    w.push('(t.merchant LIKE ? OR t.remark LIKE ? OR t.category LIKE ? OR t.app LIKE ? OR t.raw LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)');
+    p.push(s, s, s, s, s, s);
   }
   return { sql: w.length ? 'WHERE ' + w.join(' AND ') : '', params: p };
 }
@@ -357,15 +400,15 @@ export async function saveTransaction(t: TxnInput, id?: number): Promise<number>
   const db = await getDb();
   if (id) {
     await db.runAsync(
-      `UPDATE transactions SET account_id=?, amount=?, direction=?, category=?, mode=?, merchant=?, remark=?, date=?, emi_id=?, excluded=? WHERE id=?`,
-      t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.remark, t.date, t.emi_id, t.excluded, id,
+      `UPDATE transactions SET account_id=?, amount=?, direction=?, category=?, mode=?, merchant=?, app=?, remark=?, date=?, emi_id=?, excluded=? WHERE id=?`,
+      t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.app, t.remark, t.date, t.emi_id, t.excluded, id,
     );
     return id;
   }
   const r = await db.runAsync(
-    `INSERT INTO transactions (account_id, amount, direction, category, mode, merchant, remark, date, source, ref_id, raw, emi_id, excluded, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.remark, t.date, t.source, t.ref_id, t.raw, t.emi_id, t.excluded, Date.now(),
+    `INSERT INTO transactions (account_id, amount, direction, category, mode, merchant, app, remark, date, source, ref_id, raw, emi_id, excluded, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.app, t.remark, t.date, t.source, t.ref_id, t.raw, t.emi_id, t.excluded, Date.now(),
   );
   return r.lastInsertRowId;
 }
@@ -375,15 +418,20 @@ export async function restoreTransaction(t: Transaction) {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     if (t.ref_id) await db.runAsync('DELETE FROM ignored_refs WHERE ref_id = ?', t.ref_id);
+    await db.runAsync('DELETE FROM ignored_refs WHERE ref_id IN (SELECT ref FROM txn_sources WHERE txn_id = ?)', t.id);
     await insertRow(db, 'transactions', pick(t, COLUMNS.transactions), 'OR REPLACE');
   });
 }
 
-/** Deleting an imported transaction remembers its ref so the next sync doesn't re-add it. */
+/**
+ * Deleting an imported transaction remembers its refs, and those of every other message for the
+ * same payment, so the next sync doesn't re-add it from the email copy.
+ */
 export async function deleteTransaction(id: number) {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     await db.runAsync('INSERT OR IGNORE INTO ignored_refs (ref_id) SELECT ref_id FROM transactions WHERE id = ? AND ref_id IS NOT NULL', id);
+    await db.runAsync('INSERT OR IGNORE INTO ignored_refs (ref_id) SELECT ref FROM txn_sources WHERE txn_id = ?', id);
     await db.runAsync('DELETE FROM transactions WHERE id = ?', id);
   });
 }
@@ -391,8 +439,9 @@ export async function deleteTransaction(id: number) {
 export async function refExists(refId: string): Promise<boolean> {
   const db = await getDb();
   const r = await db.getFirstAsync<{ x: number }>(
-    'SELECT 1 AS x FROM transactions WHERE ref_id = ? UNION ALL SELECT 1 FROM ignored_refs WHERE ref_id = ? LIMIT 1',
-    refId, refId,
+    `SELECT 1 AS x FROM transactions WHERE ref_id = ? UNION ALL SELECT 1 FROM ignored_refs WHERE ref_id = ?
+     UNION ALL SELECT 1 FROM txn_sources WHERE ref = ? LIMIT 1`,
+    refId, refId, refId,
   );
   return r != null;
 }
@@ -401,7 +450,7 @@ export async function refExists(refId: string): Promise<boolean> {
  * Same money movement already recorded from a *different* source (SMS + email of one payment,
  * or a manual entry followed by the bank SMS)? Same-source repeats are genuine separate payments.
  */
-export async function findNearDuplicate(amount: number, direction: Direction, accountId: number | null, date: number, source: string): Promise<boolean> {
+export async function findNearDuplicate(amount: number, direction: Direction, accountId: number | null, date: number, source: string): Promise<number | null> {
   const db = await getDb();
   const window = 20 * 60 * 1000;
   const r = await db.getFirstAsync<{ id: number }>(
@@ -409,7 +458,140 @@ export async function findNearDuplicate(amount: number, direction: Direction, ac
      AND source != ? AND (account_id IS ? OR account_id IS NULL OR ? IS NULL) LIMIT 1`,
     amount, direction, date - window, date + window, source, accountId, accountId,
   );
-  return r != null;
+  return r?.id ?? null;
+}
+
+// ---------- messages behind a transaction ----------
+
+/** Remember a message that reported a transaction (see TxnMessage). */
+export async function addTxnSource(m: TxnMessage) {
+  const db = await getDb();
+  await db.runAsync(
+    `INSERT OR IGNORE INTO txn_sources (ref, txn_id, channel, role, sender, raw, date, amount, direction)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    m.ref, m.txn_id, m.channel, m.role, m.sender, m.raw, m.date, m.amount, m.direction,
+  );
+}
+
+/** Every message for a transaction, oldest first. */
+export async function listTxnSources(txnId: number): Promise<TxnMessage[]> {
+  const db = await getDb();
+  return db.getAllAsync<TxnMessage>('SELECT * FROM txn_sources WHERE txn_id = ? ORDER BY date, rowid', txnId);
+}
+
+/** A lender's receipt can come days before or after the bank's NACH debit (advance EMIs). */
+const RECEIPT_WINDOW = 4 * 24 * 60 * 60 * 1000;
+
+/**
+ * File a lender's receipt under the bank debit it confirms: same amount, closest in time, EMIs
+ * and auto-debits first. With no such debit yet it waits (txn_id null) for claimLenderReceipts.
+ */
+export async function addLenderReceipt(m: Omit<TxnMessage, 'txn_id' | 'role'>): Promise<number | null> {
+  const db = await getDb();
+  const t = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM transactions t WHERE ABS(amount - ?) < 0.01 AND direction = ? AND date BETWEEN ? AND ?
+     ORDER BY EXISTS (SELECT 1 FROM txn_sources s WHERE s.txn_id = t.id AND s.role = 'receipt'),
+              (category = 'EMI' OR mode = 'Auto-debit' OR emi_id IS NOT NULL) DESC, ABS(date - ?) LIMIT 1`,
+    m.amount, m.direction, m.date - RECEIPT_WINDOW, m.date + RECEIPT_WINDOW, m.date,
+  );
+  await addTxnSource({ ...m, txn_id: t?.id ?? null, role: 'receipt' });
+  return t?.id ?? null;
+}
+
+/** A new transaction picks up a lender receipt that arrived before it. */
+export async function claimLenderReceipts(txnId: number, amount: number, direction: Direction, date: number) {
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE txn_sources SET txn_id = ? WHERE ref = (
+       SELECT ref FROM txn_sources WHERE txn_id IS NULL AND role = 'receipt' AND ABS(amount - ?) < 0.01 AND direction = ?
+       AND date BETWEEN ? AND ? ORDER BY ABS(date - ?) LIMIT 1)`,
+    txnId, amount, direction, date - RECEIPT_WINDOW, date + RECEIPT_WINDOW, date,
+  );
+}
+
+// ---------- payment apps ----------
+
+/** How far apart a payment's bank alert and its app notification / receipt email may be. */
+const HINT_WINDOW = 15 * 60 * 1000;
+
+// Keep a shop name over a bare UPI ID or a "UPI/P2M/433/..." reference.
+const MERCHANT_FROM_HINT = `merchant = CASE WHEN merchant IS NULL OR merchant LIKE '%@%' OR merchant LIKE '%/%' THEN COALESCE(?, merchant) ELSE merchant END`;
+
+/** Tag a transaction with its app if it has none yet. */
+export async function setTransactionApp(id: number, app: string) {
+  const db = await getDb();
+  await db.runAsync('UPDATE transactions SET app = ? WHERE id = ? AND app IS NULL', app, id);
+}
+
+export interface AppHint {
+  ref: string;
+  app: string;
+  amount: number;
+  direction: Direction;
+  merchant: string | null;
+  date: number;
+  channel?: TxnMessage['channel'];
+  sender?: string | null;
+  raw?: string | null;
+}
+
+/** Tie a hint to its transaction, and list the notification / receipt among its messages. */
+async function linkHint(db: SQLite.SQLiteDatabase, h: AppHint, txnId: number) {
+  await db.runAsync('UPDATE app_hints SET txn_id = ? WHERE ref = ?', txnId, h.ref);
+  await db.runAsync(
+    `INSERT OR IGNORE INTO txn_sources (ref, txn_id, channel, role, sender, raw, date, amount, direction)
+     VALUES (?, ?, ?, 'app', ?, ?, ?, ?, ?)`,
+    h.ref, txnId, h.channel ?? 'notification', h.sender ?? h.app, h.raw ?? null, h.date, h.amount, h.direction,
+  );
+}
+
+/**
+ * Record that a payment app reported this payment, and tag the matching transaction
+ * (same amount and direction, closest in time) if it is already here. Returns true when a
+ * transaction was tagged.
+ */
+export async function addAppHint(h: AppHint): Promise<boolean> {
+  const db = await getDb();
+  const r = await db.runAsync(
+    `INSERT OR IGNORE INTO app_hints (ref, app, amount, direction, merchant, date, channel, sender, raw)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    h.ref, h.app, h.amount, h.direction, h.merchant, h.date, h.channel ?? 'notification', h.sender ?? null, h.raw ?? null,
+  );
+  if (!r.changes) return false;
+  await db.runAsync('DELETE FROM app_hints WHERE date < ?', Date.now() - 60 * 24 * 60 * 60 * 1000);
+  const t = await db.getFirstAsync<{ id: number }>(
+    `SELECT id FROM transactions WHERE app IS NULL AND ABS(amount - ?) < 0.01 AND direction = ? AND date BETWEEN ? AND ?
+     ORDER BY ABS(date - ?) LIMIT 1`,
+    h.amount, h.direction, h.date - HINT_WINDOW, h.date + HINT_WINDOW, h.date,
+  );
+  if (!t) return false;
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(`UPDATE transactions SET app = ?, ${MERCHANT_FROM_HINT} WHERE id = ?`, h.app, h.merchant, t.id);
+    await linkHint(db, h, t.id);
+  });
+  return true;
+}
+
+/** A new transaction picks up an app hint that arrived before it. Returns the app, if any. */
+export async function applyAppHint(txnId: number, amount: number, direction: Direction, date: number): Promise<string | null> {
+  const db = await getDb();
+  const h = await db.getFirstAsync<AppHint>(
+    `SELECT * FROM app_hints WHERE txn_id IS NULL AND ABS(amount - ?) < 0.01 AND direction = ? AND date BETWEEN ? AND ?
+     ORDER BY ABS(date - ?) LIMIT 1`,
+    amount, direction, date - HINT_WINDOW, date + HINT_WINDOW, date,
+  );
+  if (!h) return null;
+  await db.withTransactionAsync(async () => {
+    await db.runAsync(`UPDATE transactions SET app = ?, ${MERCHANT_FROM_HINT} WHERE id = ? AND app IS NULL`, h.app, h.merchant, txnId);
+    await linkHint(db, h, txnId);
+  });
+  return h.app;
+}
+
+/** Imported transactions without an app, for re-reading their original message. */
+export async function transactionsMissingApp(): Promise<{ id: number; raw: string }[]> {
+  const db = await getDb();
+  return db.getAllAsync("SELECT id, raw FROM transactions WHERE app IS NULL AND raw IS NOT NULL AND source != 'manual'");
 }
 
 export interface Totals { income: number; expense: number }
@@ -511,6 +693,8 @@ export interface DbDump {
   categories: Category[];
   emis: Emi[];
   settings: { key: string; value: string | null }[];
+  /** Absent in backups made before messages were kept per transaction. */
+  txn_sources?: TxnMessage[];
 }
 
 /** Settings that are device-specific and should not travel in a backup. */
@@ -523,6 +707,7 @@ export async function dumpAll(): Promise<DbDump> {
     transactions: await db.getAllAsync<Transaction>('SELECT * FROM transactions'),
     categories: await db.getAllAsync<Category>('SELECT * FROM categories'),
     emis: await db.getAllAsync<Emi>('SELECT * FROM emis'),
+    txn_sources: await db.getAllAsync<TxnMessage>('SELECT * FROM txn_sources'),
     settings: (await db.getAllAsync<{ key: string; value: string | null }>('SELECT * FROM settings')).filter(
       (s) => !LOCAL_ONLY_SETTINGS.includes(s.key),
     ),
@@ -541,9 +726,10 @@ function insertRow(db: SQLite.SQLiteDatabase, table: string, row: object, mode: 
 const COLUMNS: Record<keyof DbDump, string[]> = {
   accounts: ['id', 'name', 'type', 'bank', 'last4', 'color', 'opening_balance', 'credit_limit', 'billing_day', 'due_day', 'last_balance', 'last_balance_at', 'archived', 'created_at'],
   emis: ['id', 'name', 'lender', 'account_id', 'principal', 'emi_amount', 'interest_rate', 'start_date', 'tenure_months', 'paid_before', 'active', 'notes', 'created_at'],
-  transactions: ['id', 'account_id', 'amount', 'direction', 'category', 'mode', 'merchant', 'remark', 'date', 'source', 'ref_id', 'raw', 'emi_id', 'excluded', 'created_at'],
+  transactions: ['id', 'account_id', 'amount', 'direction', 'category', 'mode', 'merchant', 'app', 'remark', 'date', 'source', 'ref_id', 'raw', 'emi_id', 'excluded', 'created_at'],
   categories: ['name', 'icon', 'kind', 'sort'],
   settings: ['key', 'value'],
+  txn_sources: ['ref', 'txn_id', 'channel', 'role', 'sender', 'raw', 'date', 'amount', 'direction'],
 };
 
 function pick(row: any, cols: string[]) {
@@ -562,14 +748,15 @@ export async function restoreAll(d: DbDump, mode: 'replace' | 'merge'): Promise<
   let added = 0;
   await db.withTransactionAsync(async () => {
     if (mode === 'replace') {
-      await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM categories;');
+      await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM categories; DELETE FROM txn_sources;');
       await db.runAsync(`DELETE FROM settings WHERE key NOT IN (${LOCAL_ONLY_SETTINGS.map(() => '?').join(',')})`, ...LOCAL_ONLY_SETTINGS);
-      for (const table of ['categories', 'settings', 'accounts', 'emis', 'transactions'] as (keyof DbDump)[]) {
+      for (const table of ['categories', 'settings', 'accounts', 'emis', 'transactions', 'txn_sources'] as (keyof DbDump)[]) {
         for (const r of (d[table] ?? []) as object[]) {
           await insertRow(db, table, pick(r, COLUMNS[table]), 'OR REPLACE');
           if (table === 'transactions') added++;
         }
       }
+      await db.execAsync(BACKFILL_SOURCES);
       return;
     }
 
@@ -601,27 +788,39 @@ export async function restoreAll(d: DbDump, mode: 'replace' | 'merge'): Promise<
       }
     }
 
+    const txnMap = new Map<number, number>();
     for (const t of d.transactions ?? []) {
       const accountId = t.account_id != null ? accMap.get(t.account_id) ?? null : null;
       const dup = t.ref_id
-        ? await db.getFirstAsync('SELECT id FROM transactions WHERE ref_id = ?', t.ref_id)
-        : await db.getFirstAsync(
+        ? await db.getFirstAsync<{ id: number }>('SELECT id FROM transactions WHERE ref_id = ?', t.ref_id)
+        : await db.getFirstAsync<{ id: number }>(
             'SELECT id FROM transactions WHERE amount = ? AND date = ? AND direction = ? AND account_id IS ?',
             t.amount, t.date, t.direction, accountId,
           );
-      if (dup) continue;
+      if (dup) {
+        txnMap.set(t.id, dup.id);
+        continue;
+      }
       const { id: _id, ...rest } = pick(t, COLUMNS.transactions) as any;
       rest.account_id = accountId;
       rest.emi_id = t.emi_id != null ? emiMap.get(t.emi_id) ?? null : null;
-      await insertRow(db, 'transactions', rest, 'OR IGNORE');
+      const r = await insertRow(db, 'transactions', rest, 'OR IGNORE');
+      if (r.changes) txnMap.set(t.id, r.lastInsertRowId);
       added++;
     }
+
+    for (const s of d.txn_sources ?? []) {
+      const txnId = s.txn_id != null ? txnMap.get(s.txn_id) : null;
+      if (txnId === undefined) continue;
+      await insertRow(db, 'txn_sources', { ...pick(s, COLUMNS.txn_sources), txn_id: txnId }, 'OR IGNORE');
+    }
+    await db.execAsync(BACKFILL_SOURCES);
   });
   return { added };
 }
 
 export async function wipeAll() {
   const db = await getDb();
-  await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM ignored_refs;');
+  await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM ignored_refs; DELETE FROM app_hints; DELETE FROM txn_sources;');
   await db.runAsync("DELETE FROM settings WHERE key IN ('lastSmsSync', 'lastGmailSync')");
 }

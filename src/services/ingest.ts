@@ -1,5 +1,10 @@
 import {
   addAccountNumber,
+  addAppHint,
+  addLenderReceipt,
+  addTxnSource,
+  applyAppHint,
+  claimLenderReceipts,
   findNearDuplicate,
   getDb,
   getSetting,
@@ -8,11 +13,12 @@ import {
   refExists,
   saveAccount,
   saveTransaction,
+  setTransactionApp,
   updateAccountBalanceSnapshot,
 } from '../db/database';
 import type { Account, TxnSource } from '../types';
 import { hash } from '../utils/format';
-import { isLikelyBankSender, parseMessage, type ParsedTxn } from './parser';
+import { appForEmailSender, isLikelyBankSender, parseLenderReceipt, parseMessage, type ParsedTxn } from './parser';
 
 export interface IncomingMessage {
   sender: string;
@@ -81,37 +87,74 @@ async function resolveAccount(p: ParsedTxn): Promise<number | null> {
   return null;
 }
 
+/** The user's own UPI IDs from Settings ("Your UPI IDs"), comma or space separated. */
+export async function getMyVpas(): Promise<string[]> {
+  return ((await getSetting('myUpiIds')) ?? '').split(/[\s,;]+/).filter((v) => v.includes('@'));
+}
+
 /** Parse one message and store it as a transaction. Returns true when something new was added. */
 export async function ingestMessage(msg: IncomingMessage): Promise<boolean> {
   if (msg.source === 'sms' && !isLikelyBankSender(msg.sender)) return false;
   const refId = refIdFor(msg);
   if (await refExists(refId)) return false;
 
-  const p = parseMessage(msg.body, msg.sender);
-  if (!p) return false;
+  const raw = msg.body.slice(0, 2000);
+  const p = parseMessage(msg.body, msg.sender, { myVpas: await getMyVpas() });
+  if (!p) {
+    // A lender's "EMI received" isn't a transaction; it goes with the bank's debit for that EMI.
+    const receipt = parseLenderReceipt(msg.body);
+    if (receipt) await addLenderReceipt({ ref: refId, channel: msg.source, sender: msg.sender, raw, date: msg.date, ...receipt });
+    return false;
+  }
+
+  // A payment app's receipt email only says which app paid; the bank alert is the record.
+  const receiptApp = msg.source === 'email' ? appForEmailSender(msg.sender) : null;
+  if (receiptApp) {
+    await addAppHint({
+      ref: refId, app: receiptApp, amount: p.amount, direction: p.direction, merchant: p.merchant, date: msg.date,
+      channel: 'email', sender: msg.sender, raw,
+    });
+    return false;
+  }
 
   const accountId = await resolveAccount(p);
 
-  if (await findNearDuplicate(p.amount, p.direction, accountId, msg.date, msg.source)) return false;
+  const dup = await findNearDuplicate(p.amount, p.direction, accountId, msg.date, msg.source);
+  if (dup) {
+    // The same payment seen again (SMS + email): keep what this copy adds, and the copy itself.
+    if (p.app) await setTransactionApp(dup, p.app);
+    await addTxnSource({
+      ref: refId, txn_id: dup, channel: msg.source, role: 'copy', sender: msg.sender, raw, date: msg.date,
+      amount: p.amount, direction: p.direction,
+    });
+    return false;
+  }
 
   const emiId = p.direction === 'debit' && (p.category === 'EMI' || p.mode === 'Auto-debit') ? await matchEmi(p.amount) : null;
 
-  await saveTransaction({
+  const txnId = await saveTransaction({
     account_id: accountId,
     amount: p.amount,
     direction: p.direction,
     category: emiId ? 'EMI' : p.category,
     mode: p.mode,
     merchant: p.merchant,
+    app: p.app,
     remark: null,
     date: msg.date,
     source: msg.source,
     ref_id: refId,
-    raw: msg.body.slice(0, 2000),
+    raw,
     emi_id: emiId,
     excluded: p.excluded ? 1 : 0,
   });
 
+  await addTxnSource({
+    ref: refId, txn_id: txnId, channel: msg.source, role: 'record', sender: msg.sender, raw, date: msg.date,
+    amount: p.amount, direction: p.direction,
+  });
+  if (p.direction === 'debit') await claimLenderReceipts(txnId, p.amount, p.direction, msg.date);
+  if (!p.app) await applyAppHint(txnId, p.amount, p.direction, msg.date);
   if (accountId && p.balance != null) await updateAccountBalanceSnapshot(accountId, p.balance, msg.date);
   return true;
 }

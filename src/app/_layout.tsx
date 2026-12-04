@@ -7,6 +7,7 @@ import { AppState, View } from 'react-native';
 import { SafeAreaProvider } from 'react-native-safe-area-context';
 import { LockGate } from '../components/LockGate';
 import { SnackbarHost, snack } from '../components/Snackbar';
+import { listenForAppNotifications } from '../services/paymentApps';
 import { hasSmsPermission, listenForSms } from '../services/smsSync';
 import { syncAll } from '../services/sync';
 import { AppThemeProvider, useAppTheme } from '../theme';
@@ -18,6 +19,7 @@ SplashScreen.setOptions({ duration: 300, fade: true });
 function useAutoSync() {
   useEffect(() => {
     let unsubscribe = () => {};
+    const stopAppNotifications = listenForAppNotifications();
     (async () => {
       if (await hasSmsPermission()) unsubscribe = listenForSms(() => snack('New transaction added from SMS'));
       syncAll();
@@ -27,6 +29,7 @@ function useAutoSync() {
     });
     return () => {
       unsubscribe();
+      stopAppNotifications();
       sub.remove();
     };
   }, []);
@@ -69,6 +72,7 @@ function Navigator() {
           <Stack.Screen name="account-form" options={{ title: 'Account', presentation: 'modal' }} />
           <Stack.Screen name="emi-form" options={{ title: 'EMI', presentation: 'modal' }} />
           <Stack.Screen name="categories" options={{ title: 'Categories' }} />
+          <Stack.Screen name="statement" options={{ title: 'Export statement', presentation: 'modal' }} />
           <Stack.Screen name="backup-password" options={{ ...sheet, headerShown: false }} />
           <Stack.Screen name="merge-account" options={{ ...sheet, headerShown: false }} />
         </Stack>

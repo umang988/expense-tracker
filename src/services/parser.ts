@@ -20,6 +20,50 @@ export interface ParsedTxn {
   /** Available balance (bank) or available limit (card), when the message states one. */
   balance: number | null;
   excluded: boolean;
+  /** UPI app the payment was made with, when the message names the user's own UPI ID. */
+  app: string | null;
+}
+
+export interface ParseOptions {
+  /** The user's own UPI IDs. A message mentioning one of them names the app for sure. */
+  myVpas?: string[];
+}
+
+/**
+ * UPI apps: Android package names (for notifications and the installed-app scan), the UPI ID
+ * endings ("handles") each app gives its users, and the domains its receipt emails come from.
+ * A handle only identifies the app on the *user's own* UPI ID: a shop's ID says which app the
+ * shop uses, so findOwnVpa never looks at the other party's ID.
+ */
+export const UPI_APPS: { name: string; packages: string[]; handles: string[]; emails: string[] }[] = [
+  { name: 'Google Pay', packages: ['com.google.android.apps.nbu.paisa.user'], handles: ['okicici', 'okhdfcbank', 'oksbi', 'okaxis'], emails: [] },
+  { name: 'PhonePe', packages: ['com.phonepe.app'], handles: ['ybl', 'ibl', 'axl'], emails: ['phonepe.com'] },
+  { name: 'Paytm', packages: ['net.one97.paytm'], handles: ['paytm', 'ptyes', 'ptaxis', 'pthdfc', 'ptsbi'], emails: ['paytm.com'] },
+  { name: 'CRED', packages: ['com.dreamplug.androidapp'], handles: ['axisb'], emails: ['cred.club'] },
+  { name: 'Amazon Pay', packages: ['in.amazon.mShop.android.shopping'], handles: ['apl', 'yapl', 'rapl'], emails: ['amazonpay.in'] },
+  { name: 'WhatsApp', packages: ['com.whatsapp', 'com.whatsapp.w4b'], handles: ['waicici', 'wahdfcbank', 'waaxis', 'wasbi'], emails: [] },
+  { name: 'BHIM', packages: ['in.org.npci.upiapp'], handles: ['upi'], emails: [] },
+  { name: 'MobiKwik', packages: ['com.mobikwik_new'], handles: ['ikwik'], emails: ['mobikwik.com'] },
+  { name: 'Navi', packages: ['com.naviapp'], handles: ['naviaxis'], emails: [] },
+  { name: 'Jupiter', packages: ['money.jupiter'], handles: ['jupiteraxis'], emails: [] },
+  { name: 'Fi', packages: ['com.epifi.paisa'], handles: ['fifederal'], emails: [] },
+  { name: 'super.money', packages: ['money.super.payments'], handles: ['superyes'], emails: [] },
+];
+
+export function appForVpa(vpa: string): string | null {
+  const handle = vpa.split('@')[1]?.toLowerCase();
+  return (handle && UPI_APPS.find((a) => a.handles.includes(handle))?.name) || null;
+}
+
+export function appForPackage(pkg: string): string | null {
+  return UPI_APPS.find((a) => a.packages.includes(pkg))?.name ?? null;
+}
+
+/** Receipt emails from a payment app (not its bank: paytmbank.com is not paytm.com). */
+export function appForEmailSender(sender: string): string | null {
+  const domain = /@([A-Za-z0-9.\-]+)/.exec(sender)?.[1]?.toLowerCase();
+  if (!domain) return null;
+  return UPI_APPS.find((a) => a.emails.some((d) => domain === d || domain.endsWith(`.${d}`)))?.name ?? null;
 }
 
 // Sender-ID fragments (e.g. "VM-HDFCBK-S") and email domains -> display name.
@@ -75,6 +119,20 @@ const REJECT: RegExp[] = [
   /\bmandate\b.*\b(created|registered|set up|setup)\b/i,
 ];
 
+// A lender's receipt ("EMI of Rs X received towards loan account ..."): the bank's debit alert is
+// the record of this payment, and the receipt names no account of ours. parseLenderReceipt reads it.
+const LENDER_RECEIPT = /\b(emi|instal?ment|repayment)\b.{0,60}\breceived\b|\breceived\b.{0,60}\b(towards|for|against)\b.{0,40}\bloan\b/i;
+
+/** A lender confirming it got a loan payment: never a transaction, but it belongs to the bank's debit. */
+export function parseLenderReceipt(rawText: string): { amount: number; direction: Direction } | null {
+  const text = rawText.replace(/\s+/g, ' ').trim();
+  if (!LENDER_RECEIPT.test(text) || REJECT.some((r) => r.test(text))) return null;
+  AMOUNT_RE.lastIndex = 0;
+  const m = AMOUNT_RE.exec(text);
+  const amount = m ? cleanAmount(m[1]) : NaN;
+  return Number.isFinite(amount) && amount > 0 ? { amount, direction: 'debit' } : null;
+}
+
 const AMOUNT_RE = /(?:rs\.?|inr|₹|rupees)\s*:?\s*([0-9]+(?:,[0-9]{2,3})*(?:\.[0-9]{1,2})?)/gi;
 const BALANCE_CONTEXT = /(bal(ance)?|avl|avail(able)?|limit|outstanding|o\/s)[^0-9]{0,20}$/i;
 
@@ -103,7 +161,7 @@ function findLast4(text: string): string | null {
   return null;
 }
 
-const MERCHANT_STOP = /^(your|a\/c|ac|acct|account|card|the|rs|inr|bank|you|upi|imps|neft|on|via|ref)\b/i;
+const MERCHANT_STOP = /^(your|a\/c|ac|acct|account|card|the|rs|inr|bank|you|upi|imps|neft|nach|ecs|emi|on|via|ref)\b/i;
 
 function tidyMerchant(m: string | undefined): string | null {
   if (!m) return null;
@@ -115,7 +173,7 @@ function tidyMerchant(m: string | undefined): string | null {
 }
 
 function findMerchant(text: string, direction: Direction): string | null {
-  const end = String.raw`(?=\s+(?:on|via|ref|txn|using|for|dated|avl|avail|from|upi|w\.e\.f|at)\b|[.,;(]|\s*$)`;
+  const end = String.raw`(?=\s+(?:on|via|ref|txn|using|for|dated|avl|avail|from|upi|w\.e\.f|at|umrn|mandate|successful(?:ly)?)\b|[.,;(]|\s*$)`;
   const name = String.raw`([A-Za-z0-9][A-Za-z0-9 &'._\-\/*@]{1,45}?)`;
   const vpa = String.raw`([A-Za-z0-9._\-]+@[A-Za-z][A-Za-z0-9.\-]+)`;
   const patterns: RegExp[] =
@@ -124,6 +182,7 @@ function findMerchant(text: string, direction: Direction): string | null {
           new RegExp(String.raw`\bat\s+${name}${end}`, 'i'),
           new RegExp(String.raw`(?:to|towards)\s+(?:vpa\s+)?${vpa}`, 'i'),
           new RegExp(String.raw`(?:paid to|sent to|trf to|transfer(?:red)? to|to)\s+${name}${end}`, 'i'),
+          new RegExp(String.raw`\btowards\s+${name}${end}`, 'i'),
           new RegExp(String.raw`\binfo[:\s-]+${name}${end}`, 'i'),
           new RegExp(String.raw`\bfor\s+${name}${end}`, 'i'),
         ]
@@ -142,13 +201,46 @@ function findMerchant(text: string, direction: Direction): string | null {
   return null;
 }
 
+// A UPI ID's handle is a single word (ybl, okicici). "care@hdfcbank.net" is an email address.
+const VPA = String.raw`([A-Za-z0-9._\-]+@[A-Za-z0-9]+)(?![A-Za-z0-9]|\.[A-Za-z])`;
+
+/**
+ * The user's own UPI ID in an alert, never the other party's. Either it is one the user listed,
+ * or its position says so: a debit is "from" our ID (the payee follows "to"), a credit lands
+ * "to/in your VPA" (the payer follows "from").
+ */
+function findOwnVpa(text: string, direction: Direction, merchant: string | null, myVpas: string[]): string | null {
+  const mine = new Set(myVpas.map((v) => v.trim().toLowerCase()).filter(Boolean));
+  if (mine.size) {
+    for (const m of text.matchAll(new RegExp(VPA, 'g'))) {
+      if (mine.has(m[1].toLowerCase())) return m[1];
+    }
+  }
+  const idWord = String.raw`(?:upi\s*id|vpa|upi)`;
+  const patterns =
+    direction === 'debit'
+      ? [
+          new RegExp(String.raw`\b(?:from|by)\s+(?:your\s+)?(?:${idWord}\s*[:\-]?\s*)?${VPA}`, 'i'),
+          new RegExp(String.raw`\byour\s+${idWord}\s*[:\-]?\s*${VPA}`, 'i'),
+        ]
+      : [
+          new RegExp(String.raw`\b(?:to|in|into|on)\s+(?:your\s+)?${idWord}\s*[:\-]?\s*${VPA}`, 'i'),
+          new RegExp(String.raw`\byour\s+${idWord}\s*[:\-]?\s*${VPA}`, 'i'),
+        ];
+  for (const p of patterns) {
+    const m = p.exec(text);
+    if (m && m[1].toLowerCase() !== merchant?.toLowerCase()) return m[1];
+  }
+  return null;
+}
+
 function detectMode(text: string): string | null {
   if (/\b(upi|vpa)\b/i.test(text)) return 'UPI';
   if (/\batm\b|cash withdrawal|withdrawn/i.test(text)) return 'ATM';
   if (/\bneft\b/i.test(text)) return 'NEFT';
   if (/\bimps\b/i.test(text)) return 'IMPS';
   if (/\brtgs\b/i.test(text)) return 'NetBanking';
-  if (/\b(nach|ecs|auto[\s-]?debit|si\b|standing instruction|e-?mandate)/i.test(text)) return 'Auto-debit';
+  if (/\b(nach|ecs|umrn|auto[\s-]?debit|si\b|standing instruction|e-?mandate)/i.test(text)) return 'Auto-debit';
   if (/net ?banking|\bnetbanking\b/i.test(text)) return 'NetBanking';
   if (/\bcard\b|\bpos\b|spent/i.test(text)) return 'Card';
   return null;
@@ -156,7 +248,7 @@ function detectMode(text: string): string | null {
 
 const CATEGORY_RULES: [RegExp, string][] = [
   [/credit card (bill|payment)|\bpayment\b.{0,40}\breceived\b.{0,40}\bcard\b|payment (received )?(towards|on|for) (your )?(credit )?card|card ?(bill|dues)|cc bill|thank you for (the )?payment/i, 'Credit Card Bill'],
-  [/\bemi\b|loan (repayment|instal)|\bnach\b.*(loan|finance)|bajaj fin|home ?loan|car ?loan/i, 'EMI'],
+  [/\bemi\b|\bloan\b|\bnach\b.*financ|finserv|fincorp|bajaj fin|tata capital|home credit|home ?loan|car ?loan/i, 'EMI'],
   [/salary|\bsal\b|payroll/i, 'Salary'],
   [/interest (credited|paid)|\bint\.? (pd|cr)\b|interest/i, 'Interest'],
   [/refund|reversal|reversed|cashback/i, 'Refund'],
@@ -188,10 +280,10 @@ export function guessCategory(text: string, direction: Direction): string {
   return direction === 'credit' ? 'Income' : 'Other';
 }
 
-export function parseMessage(rawText: string, sender = ''): ParsedTxn | null {
+export function parseMessage(rawText: string, sender = '', opts: ParseOptions = {}): ParsedTxn | null {
   const text = rawText.replace(/\s+/g, ' ').trim();
   if (text.length < 15) return null;
-  if (REJECT.some((r) => r.test(text))) return null;
+  if (REJECT.some((r) => r.test(text)) || LENDER_RECEIPT.test(text)) return null;
 
   // Amounts: the first one that isn't a balance / limit is the transaction amount.
   let amount: number | null = null;
@@ -224,6 +316,7 @@ export function parseMessage(rawText: string, sender = ''): ParsedTxn | null {
   const isCreditCard = !isDebitCard && /credit card|\bcc\b|creditcard/i.test(text);
   const category = guessCategory(text, direction);
   const merchant = findMerchant(text, direction);
+  const ownVpa = findOwnVpa(text, direction, merchant, opts.myVpas ?? []);
 
   return {
     amount,
@@ -237,5 +330,6 @@ export function parseMessage(rawText: string, sender = ''): ParsedTxn | null {
     category,
     balance,
     excluded: category === 'Credit Card Bill' || category === 'Transfer',
+    app: ownVpa ? appForVpa(ownVpa) : null,
   };
 }

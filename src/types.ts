@@ -29,6 +29,8 @@ export interface Transaction {
   category: string;
   mode: string | null;
   merchant: string | null;
+  /** UPI app used (Google Pay, PhonePe...), from the alert, the app's notification or the user. */
+  app: string | null;
   remark: string | null;
   date: number;
   source: TxnSource;
@@ -38,6 +40,25 @@ export interface Transaction {
   /** 1 = ignore in income/expense totals (self transfers, card bill payments...) */
   excluded: number;
   created_at: number;
+}
+
+/**
+ * A message that reported a transaction. One payment often arrives several times: the bank SMS,
+ * the bank email, the UPI app's notification, the lender's receipt. All of them are kept.
+ */
+export interface TxnMessage {
+  ref: string;
+  /** null while a lender receipt waits for the bank debit it belongs to. */
+  txn_id: number | null;
+  channel: 'sms' | 'email' | 'notification';
+  /** record: the message the transaction was made from. copy: the same alert again (SMS + email).
+   *  app: a payment app's notification or receipt. receipt: the payee confirming it was paid. */
+  role: 'record' | 'copy' | 'app' | 'receipt';
+  sender: string | null;
+  raw: string | null;
+  date: number;
+  amount: number | null;
+  direction: Direction | null;
 }
 
 export interface Category {

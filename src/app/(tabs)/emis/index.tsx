@@ -23,6 +23,7 @@ async function recordPayment(e: EmiRow, due: number | null) {
     category: 'EMI',
     mode: 'Auto-debit',
     merchant: e.lender || e.name,
+    app: null,
     remark: due ? `EMI for ${fmtDate(due)}` : 'EMI',
     date: due && due < now ? due : now,
     source: 'manual',

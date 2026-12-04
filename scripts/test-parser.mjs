@@ -1,5 +1,5 @@
 // Run: npm run test:parser   (Node 22.6+ strips TypeScript types natively)
-import { parseMessage } from '../src/services/parser.ts';
+import { parseLenderReceipt, parseMessage } from '../src/services/parser.ts';
 
 const cases = [
   // [sender, text, expected subset | null]
@@ -27,7 +27,24 @@ const cases = [
     { amount: 650, direction: 'debit', bank: 'SBI', last4: '3344', isDebitCard: true, isCreditCard: false }],
   ['AD-SBICRD', 'Rs.2,499.00 spent on your SBI Credit Card ending 5678 at AMAZON on 12/11/26.',
     { isDebitCard: false, isCreditCard: true }],
+  // Payment app: only the user's own UPI ID counts, never the shop's / other person's
+  ['VM-HDFCBK-S', 'Sent Rs.500.00 From HDFC Bank A/C x1234 To swiggy@ybl On 01/12/26 Ref 433512345678',
+    { merchant: 'swiggy@ybl', app: null }],
+  ['AX-AXISBK', 'Rs 250.00 debited from VPA umang99@okicici to merchant@paytm on 03-12-26. UPI Ref 4335. Not you? Call 18004195959',
+    { amount: 250, direction: 'debit', merchant: 'merchant@paytm', app: 'Google Pay' }],
+  ['JD-ICICIB', 'Your UPI ID 9876543210@ybl has been debited with Rs 120.00 for payment to chaiwala@okaxis. Ref 4321',
+    { direction: 'debit', app: 'PhonePe' }],
+  ['VK-KOTAKB', 'Rs 1,000 credited to your VPA 9876543210@ptyes from rahul@okhdfcbank on 04-12-26. UPI Ref 987',
+    { direction: 'credit', merchant: 'rahul@okhdfcbank', app: 'Paytm' }],
+  ['VK-KOTAKB', 'Rs 1,000 received from rahul@okhdfcbank in A/c XX1234 on 04-12-26. UPI Ref 987',
+    { direction: 'credit', app: null }],
+  ['AD-SBIINB', 'Rs 300 debited from A/c XX1111 to shop@okicici. For queries write to care@hdfcbank.net', { app: null }],
+  // Loan EMI by NACH mandate: the bank's alert is a debit to the lender
+  ['AX-HDFCBK-S', ' PAYMENT ALERT! \nINR 7200.00 deducted from HDFC Bank A/C No 1566 towards NAVI FINSERV LIMITED UMRN: HDFC7010801261010437',
+    { amount: 7200, direction: 'debit', bank: 'HDFC Bank', last4: '1566', merchant: 'NAVI FINSERV LIMITED', mode: 'Auto-debit', category: 'EMI' }],
   // Must be rejected
+  // The lender's receipt for that same EMI: not a credit, and the bank alert already records it
+  ['VM-NAVIFN', 'Payment Successful: Advance EMI of Rs.7,200/- received towards Navi Finserv loan account 010016732131 for November 2026.', null],
   ['VM-HDFCBK', '123456 is the OTP for txn of INR 2000.00 at AMAZON on HDFC Bank card ending 1234. Valid till 10:20. Do not share OTP.', null],
   ['AD-SBICRD', 'Your SBI Card statement is generated. Total amount due Rs 12,000, minimum amount due Rs 600, due date 20-Dec-26.', null],
   ['VK-PAYTMB', 'Rahul has requested money Rs 500 from you on Paytm. Click to pay.', null],
@@ -37,6 +54,22 @@ const cases = [
 ];
 
 let pass = 0;
+let total = cases.length + 4;
+
+// A lender's receipt is filed under the bank debit it confirms; card bill payments aren't receipts.
+const receipt = parseLenderReceipt('Payment Successful: Advance EMI of Rs.7,200/- received towards Navi Finserv loan account 010016732131 for November 2026.');
+if (receipt?.amount === 7200 && receipt.direction === 'debit') pass++;
+else console.log('FAIL: lender receipt', receipt);
+if (parseLenderReceipt('Payment of Rs 15,000.00 received towards your HDFC Bank Credit Card ending 1111 on 05-Dec-26.') === null) pass++;
+else console.log('FAIL: card payment read as lender receipt');
+if (parseLenderReceipt('INR 7200.00 deducted from HDFC Bank A/C No 1566 towards NAVI FINSERV LIMITED') === null) pass++;
+else console.log('FAIL: bank debit read as lender receipt');
+
+// A UPI ID the user listed in Settings wins wherever it appears in the message.
+const listed = parseMessage('Rs 75 debited for UPI txn to shop@okaxis. Payer myname@axisb. Ref 11', 'AX-AXISBK', { myVpas: ['MyName@axisb'] });
+if (listed?.app === 'CRED') pass++;
+else console.log('FAIL: listed UPI ID', listed);
+
 for (const [sender, text, exp] of cases) {
   const isBankSender = /[A-Za-z]/.test(sender);
   const got = isBankSender ? parseMessage(text, sender) : null;
@@ -50,5 +83,5 @@ for (const [sender, text, exp] of cases) {
     console.log('  got     ', got);
   }
 }
-console.log(`${pass}/${cases.length} passed`);
-process.exit(pass === cases.length ? 0 : 1);
+console.log(`${pass}/${total} passed`);
+process.exit(pass === total ? 0 : 1);
