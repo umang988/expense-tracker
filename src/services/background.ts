@@ -4,6 +4,7 @@ import { getSetting } from '../db/database';
 import { syncGmail } from './gmailSync';
 import { processAppNotifications } from './paymentApps';
 import { syncSms } from './smsSync';
+import { runUpkeep } from './upkeep';
 
 export const SYNC_TASK = 'expense-sync';
 
@@ -13,6 +14,7 @@ TaskManager.defineTask(SYNC_TASK, async () => {
     await processAppNotifications();
     await syncSms();
     if (await getSetting('gmailEmail')) await syncGmail();
+    await runUpkeep({ backup: true });
     return BackgroundTask.BackgroundTaskResult.Success;
   } catch (e) {
     console.warn('background sync failed', e);

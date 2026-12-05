@@ -15,31 +15,56 @@ type RowProps = {
   excluded: boolean;
   source: TxnWithAccount['source'];
   icon?: string | null;
+  hasReceipt: boolean;
+  /** Selection mode (Transactions list): a press toggles instead of opening. */
+  selecting?: boolean;
+  selected?: boolean;
+  onToggle?: (id: number) => void;
 };
 
 const open = (id: number) => router.push(`/transaction/${id}`);
 
 /** One transaction as a list row. Takes a transaction; renders a memoised row of primitives. */
-export function TxnRow({ t, icon }: { t: TxnWithAccount; icon?: string | null }) {
+export function TxnRow({
+  t,
+  icon,
+  selecting,
+  selected,
+  onToggle,
+}: {
+  t: TxnWithAccount;
+  icon?: string | null;
+  selecting?: boolean;
+  selected?: boolean;
+  onToggle?: (id: number) => void;
+}) {
   return (
     <TxnRowView
       id={t.id}
       title={t.merchant || t.remark || t.category}
-      detail={[t.merchant ? `${t.category}, ${t.account_name ?? 'no account'}` : t.account_name ?? 'No account', t.app].filter(Boolean).join(' · ')}
+      detail={[t.merchant ? `${t.category}, ${t.account_name ?? 'no account'}` : t.account_name ?? 'No account', t.app, t.tags?.split(',').map((x) => `#${x}`).join(' ')]
+        .filter(Boolean)
+        .join(' · ')}
       amount={t.amount}
       direction={t.direction}
       excluded={!!t.excluded}
       source={t.source}
       icon={icon}
+      hasReceipt={!!t.receipt}
+      selecting={selecting}
+      selected={selected}
+      onToggle={onToggle}
     />
   );
 }
 
-const TxnRowView = memo(function TxnRowView({ id, title, detail, amount, direction, excluded, source, icon }: RowProps) {
+const TxnRowView = memo(function TxnRowView({ id, title, detail, amount, direction, excluded, source, icon, hasReceipt, selecting, selected, onToggle }: RowProps) {
   const { c } = useAppTheme();
   return (
     <Pressable
-      onPress={() => open(id)}
+      onPress={() => (selecting && onToggle ? onToggle(id) : open(id))}
+      onLongPress={onToggle ? () => onToggle(id) : undefined}
+      accessibilityState={selecting ? { selected: !!selected } : undefined}
       accessibilityRole="button"
       accessibilityLabel={`${title}, ${direction === 'debit' ? 'paid' : 'received'} ${amount} rupees`}
       android_ripple={{ color: c.ripple }}
@@ -51,15 +76,19 @@ const TxnRowView = memo(function TxnRowView({ id, title, detail, amount, directi
         paddingVertical: spacing.sm,
         marginHorizontal: -spacing.lg,
         paddingHorizontal: spacing.lg,
-        backgroundColor: process.env.EXPO_OS !== 'android' && pressed ? c.surfaceAlt : 'transparent',
+        backgroundColor: selected ? c.primaryContainer : process.env.EXPO_OS !== 'android' && pressed ? c.surfaceAlt : 'transparent',
         opacity: excluded ? 0.6 : 1,
       })}
     >
-      <IconBubble
-        name={(icon as IconName) || (direction === 'credit' ? 'arrow-down' : 'arrow-up')}
-        color={direction === 'credit' ? c.credit : c.onPrimaryContainer}
-        bg={c.surfaceAlt}
-      />
+      {selecting ? (
+        <IconBubble name={selected ? 'checkmark' : 'ellipse-outline'} color={selected ? c.onPrimary : c.tertiaryLabel} bg={selected ? c.primary : c.surfaceAlt} />
+      ) : (
+        <IconBubble
+          name={(icon as IconName) || (direction === 'credit' ? 'arrow-down' : 'arrow-up')}
+          color={direction === 'credit' ? c.credit : c.onPrimaryContainer}
+          bg={c.surfaceAlt}
+        />
+      )}
       <View style={{ flex: 1, gap: 2 }}>
         <T numberOfLines={1}>{title}</T>
         <T variant="subhead" numberOfLines={1}>
@@ -70,6 +99,7 @@ const TxnRowView = memo(function TxnRowView({ id, title, detail, amount, directi
         <Money value={amount} direction={direction} />
         <View style={{ flexDirection: 'row', gap: spacing.xs, alignItems: 'center' }}>
           {excluded ? <T variant="caption">Not counted</T> : null}
+          {hasReceipt ? <Ionicons name="receipt-outline" size={12} color={c.tertiaryLabel} accessibilityLabel="Has a receipt" /> : null}
           {source !== 'manual' ? (
             <Ionicons
               name={source === 'sms' ? 'chatbubble-outline' : 'mail-outline'}

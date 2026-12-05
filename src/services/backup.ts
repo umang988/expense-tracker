@@ -163,11 +163,11 @@ function csvCell(v: unknown): string {
 /** Plain (unencrypted) CSV for spreadsheets. */
 export async function exportCsv() {
   const rows = await listTransactions({ limit: 1_000_000 });
-  const header = ['Date', 'Account', 'Type', 'Amount', 'Category', 'Mode', 'App', 'Merchant', 'Remark', 'Source', 'Excluded'];
+  const header = ['Date', 'Account', 'Type', 'Amount', 'Category', 'Mode', 'App', 'Merchant', 'Remark', 'Tags', 'Source', 'Excluded'];
   const lines = [header.join(',')];
   for (const t of rows) {
     lines.push(
-      [new Date(t.date).toISOString(), t.account_name, t.direction, t.amount, t.category, t.mode, t.app, t.merchant, t.remark, t.source, t.excluded ? 'yes' : '']
+      [new Date(t.date).toISOString(), t.account_name, t.direction, t.amount, t.category, t.mode, t.app, t.merchant, t.remark, t.tags, t.source, t.excluded ? 'yes' : '']
         .map(csvCell)
         .join(','),
     );

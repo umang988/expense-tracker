@@ -39,7 +39,33 @@ export interface Transaction {
   emi_id: number | null;
   /** 1 = ignore in income/expense totals (self transfers, card bill payments...) */
   excluded: number;
+  /** Comma-separated, lower-case labels that cut across categories ("goa trip,work"). */
+  tags: string | null;
+  /** file:// URI of a receipt photo kept in the app's documents folder. */
+  receipt: string | null;
   created_at: number;
+}
+
+/** One part of a split transaction. When a transaction has splits they cover its whole amount. */
+export interface TxnSplit {
+  id: number;
+  txn_id: number;
+  category: string;
+  amount: number;
+}
+
+/** Monthly spending limit. category '*' is the limit for all spending together. */
+export interface Budget {
+  category: string;
+  amount: number;
+}
+
+/** "Payments to this merchant always go in this category." */
+export interface CategoryRule {
+  merchant_key: string;
+  category: string;
+  /** The merchant name as the user saw it, for showing the rule. */
+  merchant: string | null;
 }
 
 /**

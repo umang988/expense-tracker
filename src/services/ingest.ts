@@ -7,12 +7,15 @@ import {
   claimLenderReceipts,
   findNearDuplicate,
   getDb,
+  getImportFloor,
   getSetting,
   splitLast4,
   matchEmi,
   refExists,
+  ruleCategoryFor,
   saveAccount,
   saveTransaction,
+  setCategoryFor,
   setTransactionApp,
   updateAccountBalanceSnapshot,
 } from '../db/database';
@@ -20,7 +23,9 @@ import type { Account, TxnSource } from '../types';
 import { hash } from '../utils/format';
 import {
   appForEmailSender,
+  isBankSms,
   isLikelyBankSender,
+  isOwnParty,
   mentionsDebitCard,
   parseLenderReceipt,
   parseMessage,
@@ -99,6 +104,28 @@ export async function getMyVpas(): Promise<string[]> {
   return ((await getSetting('myUpiIds')) ?? '').split(/[\s,;]+/).filter((v) => v.includes('@'));
 }
 
+/** The user's own name(s) from Settings ("Your name"), several separated by commas. */
+export async function getMyNames(): Promise<string[]> {
+  return ((await getSetting('myNames')) ?? '').split(/[,;\n]+/).map((v) => v.trim()).filter(Boolean);
+}
+
+/**
+ * After the user adds their name or UPI IDs: past payments to or from themselves become
+ * transfers. Returns how many changed. Ones the user categorised by hand as something specific
+ * are kept: only the guessed defaults (Other, Income) are changed.
+ */
+export async function markPastSelfTransfers(): Promise<number> {
+  const [myVpas, myNames] = await Promise.all([getMyVpas(), getMyNames()]);
+  if (!myVpas.length && !myNames.length) return 0;
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ id: number; merchant: string }>(
+    "SELECT id, merchant FROM transactions WHERE merchant IS NOT NULL AND category IN ('Other', 'Income')",
+  );
+  const ids = rows.filter((r) => isOwnParty(r.merchant, myVpas, myNames)).map((r) => r.id);
+  await setCategoryFor(ids, 'Transfer', false);
+  return ids.length;
+}
+
 // SMS sync, Gmail sync, the live SMS listener and the background task can all run at once.
 // Ingesting two messages in parallel lets both see "no account ••1234" and both create one, so
 // messages go through strictly one at a time.
@@ -113,11 +140,15 @@ export function ingestMessage(msg: IncomingMessage): Promise<boolean> {
 
 async function ingestOne(msg: IncomingMessage): Promise<boolean> {
   if (msg.source === 'sms' && !isLikelyBankSender(msg.sender)) return false;
+  if (msg.date < (await getImportFloor())) return false; // from before the user cleared their data
   const refId = refIdFor(msg);
   if (await refExists(refId)) return false;
 
   const raw = msg.body.slice(0, 2000);
-  const p = parseMessage(msg.body, msg.sender, { myVpas: await getMyVpas() });
+  // Lenders (Navi, Bajaj) aren't banks, but their receipts still belong with the bank's EMI debit.
+  // Every other non-bank SMS (shops, wallets, refunds "initiated") would count money twice.
+  const fromBank = msg.source !== 'sms' || isBankSms(msg.sender, msg.body);
+  const p = fromBank ? parseMessage(msg.body, msg.sender, { myVpas: await getMyVpas(), myNames: await getMyNames() }) : null;
   if (!p) {
     // A lender's "EMI received" isn't a transaction; it goes with the bank's debit for that EMI.
     const receipt = parseLenderReceipt(msg.body);
@@ -154,7 +185,7 @@ async function ingestOne(msg: IncomingMessage): Promise<boolean> {
     account_id: accountId,
     amount: p.amount,
     direction: p.direction,
-    category: emiId ? 'EMI' : p.category,
+    category: emiId ? 'EMI' : (await ruleCategoryFor(p.merchant)) ?? p.category,
     mode: p.mode,
     merchant: p.merchant,
     app: p.app,
@@ -173,7 +204,7 @@ async function ingestOne(msg: IncomingMessage): Promise<boolean> {
   });
   if (p.direction === 'debit') await claimLenderReceipts(txnId, p.amount, p.direction, msg.date);
   if (!p.app) await applyAppHint(txnId, p.amount, p.direction, msg.date);
-  if (accountId && p.balance != null) await updateAccountBalanceSnapshot(accountId, p.balance, msg.date);
+  if (accountId && p.balance != null && p.balanceKind === 'available') await updateAccountBalanceSnapshot(accountId, p.balance, msg.date);
   return true;
 }
 

@@ -1,6 +1,7 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { useEffect, useState } from 'react';
 import { Alert, View } from 'react-native';
+import { BankPicker } from '../components/BankPicker';
 import { snack } from '../components/Snackbar';
 import { Button, ChipRow, Field, Group, HeaderButton, Input, Row, Screen, Section, SwitchRow } from '../components/ui';
 import { deleteAccount, getAccount, listAccounts, saveAccount, splitLast4 } from '../db/database';
@@ -50,6 +51,16 @@ export default function AccountForm() {
   }, [id]);
 
   const isCard = type === 'credit_card';
+  const suggestedName = (b: string, t: AccountType) => (b ? `${b} ${t === 'credit_card' ? 'Card' : 'Savings'}` : '');
+
+  /** Picking a bank fills in the name too, unless the user already typed their own. */
+  const pickBank = (b: string) => {
+    if (!name.trim() || name === suggestedName(bank, type)) {
+      setName(suggestedName(b, type));
+      setNameError(null);
+    }
+    setBank(b);
+  };
 
   const save = async () => {
     if (!name.trim()) {
@@ -114,7 +125,10 @@ export default function AccountForm() {
         <ChipRow
           scroll={false}
           value={type}
-          onChange={setType}
+          onChange={(t) => {
+            if (bank && name === suggestedName(bank, type)) setName(suggestedName(bank, t));
+            setType(t);
+          }}
           options={(Object.keys(ACCOUNT_TYPE_LABEL) as AccountType[]).map((t) => ({ label: ACCOUNT_TYPE_LABEL[t], value: t, icon: TYPE_ICON[t] }))}
         />
       </Section>
@@ -133,8 +147,8 @@ export default function AccountForm() {
         </Field>
         {type === 'bank' || isCard ? (
           <>
-            <Field label="Bank">
-              <Input value={bank} onChangeText={setBank} placeholder="HDFC Bank" />
+            <Field label={isCard ? 'Card from' : 'Bank'}>
+              <BankPicker value={bank} onChange={pickBank} cards={isCard} />
             </Field>
             <Field
               label={isCard ? 'Last 4 digits of the card' : 'Last 4 digits'}

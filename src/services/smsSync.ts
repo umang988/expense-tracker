@@ -1,6 +1,6 @@
 import { PermissionsAndroid, Platform } from 'react-native';
 import SmsReader, { isSmsSupported } from '../../modules/sms-reader';
-import { getSetting, setSetting } from '../db/database';
+import { getImportFloor, getSetting, setSetting } from '../db/database';
 import { emitDataChanged } from '../store/events';
 import { ingestMany, ingestMessage } from './ingest';
 
@@ -38,6 +38,7 @@ export async function syncSms(opts: { initialDays?: number; fullDays?: number } 
   if (opts.fullDays) since = now - opts.fullDays * DAY;
   else if (last) since = last - DAY;
   else since = now - (opts.initialDays ?? 90) * DAY;
+  since = Math.max(since, await getImportFloor());
 
   const msgs = await SmsReader.getMessages(since, 5000);
   const added = await ingestMany(

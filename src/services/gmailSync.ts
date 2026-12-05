@@ -1,7 +1,8 @@
 import type * as GoogleSigninLib from '@react-native-google-signin/google-signin';
 import { GMAIL_QUERY, GMAIL_SCOPE, GOOGLE_WEB_CLIENT_ID } from '../config';
-import { getSetting, setSetting } from '../db/database';
+import { getImportFloor, getSetting, setSetting } from '../db/database';
 import { emitDataChanged } from '../store/events';
+import { htmlToText } from '../utils/emailText';
 import { ingestMany, type IncomingMessage } from './ingest';
 
 const API = 'https://gmail.googleapis.com/gmail/v1/users/me';
@@ -119,18 +120,6 @@ function findBody(p: Part, mime: string): string | null {
   return null;
 }
 
-function htmlToText(html: string): string {
-  return html
-    .replace(/<(style|script)[\s\S]*?<\/\1>/gi, ' ')
-    .replace(/<br\s*\/?>|<\/(p|div|tr|td|li)>/gi, ' ')
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/&nbsp;/g, ' ')
-    .replace(/&amp;/g, '&')
-    .replace(/&#8377;|&#x20b9;/gi, '₹')
-    .replace(/&[a-z]+;/gi, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
 
 interface GmailMessage {
   id: string;
@@ -143,7 +132,7 @@ export async function syncGmail(opts: { initialDays?: number } = {}): Promise<nu
   if (!token) return 0;
   const last = Number((await getSetting('lastGmailSync')) ?? 0);
   const now = Date.now();
-  const since = last ? last - DAY : now - (opts.initialDays ?? 60) * DAY;
+  const since = Math.max(last ? last - DAY : now - (opts.initialDays ?? 60) * DAY, await getImportFloor());
   const q = `${GMAIL_QUERY} after:${Math.floor(since / 1000)}`;
 
   const ids: string[] = [];

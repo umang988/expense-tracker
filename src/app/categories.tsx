@@ -3,11 +3,11 @@ import { useState } from 'react';
 import { Alert, Pressable } from 'react-native';
 import { snack } from '../components/Snackbar';
 import { Button, Field, Group, Input, ListItem, Screen, Section, Segmented, type IconName } from '../components/ui';
-import { addCategory, deleteCategory, listCategories } from '../db/database';
+import { addCategory, deleteCategory, deleteRule, listCategories, listRules } from '../db/database';
 import { emitDataChanged } from '../store/events';
 import { useLoad } from '../store/useLoad';
 import { spacing, useAppTheme } from '../theme';
-import type { Category, CategoryKind } from '../types';
+import type { Category, CategoryKind, CategoryRule } from '../types';
 
 const SECTIONS: { kind: CategoryKind; title: string; footer?: string }[] = [
   { kind: 'expense', title: 'Spending' },
@@ -18,6 +18,7 @@ const SECTIONS: { kind: CategoryKind; title: string; footer?: string }[] = [
 export default function Categories() {
   const { c } = useAppTheme();
   const [cats, reload] = useLoad(listCategories, [], [] as Category[]);
+  const [rules, reloadRules] = useLoad(listRules, [], [] as CategoryRule[]);
   const [name, setName] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [kind, setKind] = useState<CategoryKind>('expense');
@@ -66,6 +67,41 @@ export default function Categories() {
           />
           <Button title="Add category" icon="add" onPress={add} style={{ alignSelf: 'flex-start', marginTop: spacing.xs }} />
         </Group>
+      </Section>
+      <Section
+        title="Merchant rules"
+        footer={
+          rules.length
+            ? 'New payments to these merchants get the category shown. Deleting a rule leaves past transactions as they are.'
+            : 'Change the category of an imported transaction and choose "Always" to add a rule here.'
+        }
+      >
+        {rules.length ? (
+          <Group divided>
+            {rules.map((r) => (
+              <ListItem
+                key={r.merchant_key}
+                icon="git-compare-outline"
+                title={r.merchant ?? r.merchant_key}
+                subtitle={`Always ${r.category}`}
+                trailing={
+                  <Pressable
+                    onPress={async () => {
+                      await deleteRule(r.merchant_key);
+                      reloadRules();
+                      snack(`Rule for ${r.merchant ?? r.merchant_key} removed`);
+                    }}
+                    hitSlop={12}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Delete rule for ${r.merchant ?? r.merchant_key}`}
+                  >
+                    <Ionicons name="trash-outline" size={20} color={c.tertiaryLabel} />
+                  </Pressable>
+                }
+              />
+            ))}
+          </Group>
+        ) : null}
       </Section>
       {SECTIONS.map((s) => (
         <Section key={s.kind} title={s.title} footer={s.footer}>

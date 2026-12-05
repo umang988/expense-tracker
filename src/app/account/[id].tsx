@@ -1,7 +1,8 @@
+import { Ionicons } from '@expo/vector-icons';
 import { router, Stack, useLocalSearchParams } from 'expo-router';
 import { View } from 'react-native';
 import { TxnRow } from '../../components/TxnRow';
-import { Button, Empty, Group, HeaderButton, Money, ProgressBar, Row, Screen, Section, T } from '../../components/ui';
+import { Button, Empty, Group, HeaderButton, ListItem, Money, ProgressBar, Row, Screen, Section, T } from '../../components/ui';
 import {
   accountSummaries,
   currentCycleStart,
@@ -11,10 +12,12 @@ import {
   type AccountSummary,
   type TxnWithAccount,
 } from '../../db/database';
+import { canReconcile, reconcileAccount, type AccountReconciliation } from '../../services/reconcile';
 import { useLoad } from '../../store/useLoad';
 import { spacing, useAppTheme } from '../../theme';
 import { ACCOUNT_TYPE_LABEL } from '../../types';
 import { fmtDate, fmtDateTime } from '../../utils/format';
+import { TOLERANCE } from '../../utils/reconcile';
 
 export default function AccountDetail() {
   const { c } = useAppTheme();
@@ -26,14 +29,15 @@ export default function AccountDetail() {
       const s = (await accountSummaries()).find((x) => x.account.id === accountId) ?? null;
       const txns = await listTransactions({ accountId, limit: 30 });
       const cats = await listCategories();
-      return { s, txns, icons: new Map(cats.map((x) => [x.name, x.icon])) };
+      const recon = s && canReconcile(s.account) ? await reconcileAccount(s.account) : null;
+      return { s, txns, recon, icons: new Map(cats.map((x) => [x.name, x.icon])) };
     },
     [accountId],
-    null as null | { s: AccountSummary | null; txns: TxnWithAccount[]; icons: Map<string, string> },
+    null as null | { s: AccountSummary | null; txns: TxnWithAccount[]; recon: AccountReconciliation | null; icons: Map<string, string> },
   );
 
   if (!data) return <View style={{ flex: 1, backgroundColor: c.bg }} />;
-  const { s, txns, icons } = data;
+  const { s, txns, recon, icons } = data;
   if (!s) return <Screen>{loaded ? <Empty icon="help-circle-outline" title="This account no longer exists" /> : null}</Screen>;
   const a = s.account;
   const isCard = a.type === 'credit_card';
@@ -90,6 +94,8 @@ export default function AccountDetail() {
         </Group>
       ) : null}
 
+      {recon ? <BalanceCheckRow accountId={a.id} r={recon} /> : null}
+
       <Group padded={false} style={{ flexDirection: 'row' }}>
         <View style={{ flex: 1, padding: spacing.lg, gap: spacing.xs }}>
           <T variant="caption">Money in, all time</T>
@@ -135,5 +141,32 @@ export default function AccountDetail() {
         style={{ alignSelf: 'center' }}
       />
     </Screen>
+  );
+}
+
+function BalanceCheckRow({ accountId, r }: { accountId: number; r: AccountReconciliation }) {
+  const { c } = useAppTheme();
+  const issues = r.open.length + (r.openingDiff != null && Math.abs(r.openingDiff) >= TOLERANCE ? 1 : 0);
+  const none = r.points.length === 0;
+  const subtitle = none
+    ? "No balance in this account's alerts yet"
+    : issues
+      ? `${issues} ${issues === 1 ? 'difference' : 'differences'} with your bank`
+      : `Matches your bank, checked against ${r.points.length} alerts`;
+  return (
+    <Group divided>
+      <ListItem
+        leading={
+          <Ionicons
+            name={none ? 'scan-outline' : issues ? 'alert-circle' : 'checkmark-circle'}
+            size={22}
+            color={none ? c.secondaryLabel : issues ? c.warning : c.credit}
+          />
+        }
+        title="Balance check"
+        subtitle={subtitle}
+        onPress={() => router.push({ pathname: '/reconcile/[id]', params: { id: String(accountId) } })}
+      />
+    </Group>
   );
 }

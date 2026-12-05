@@ -3,6 +3,7 @@
   "version": "1.0.0",
   "main": "expo-router/entry",
   "dependencies": {
+    "@expo/ui": "~58.1.0",
     "@expo/vector-icons": "^15.0.2",
     "@noble/ciphers": "^2.4.0",
     "@noble/hashes": "^2.4.0",
@@ -17,15 +18,19 @@
     "expo-document-picker": "~58.0.5",
     "expo-file-system": "~58.0.16",
     "expo-font": "~58.0.12",
+    "expo-image-picker": "~58.0.10",
     "expo-linking": "~58.0.17",
     "expo-local-authentication": "~58.0.3",
+    "expo-notifications": "~58.1.11",
     "expo-print": "~58.0.9",
     "expo-router": "~58.0.34",
+    "expo-secure-store": "~58.0.3",
     "expo-sharing": "~58.0.24",
     "expo-splash-screen": "~58.0.15",
     "expo-sqlite": "~58.0.18",
     "expo-status-bar": "~58.0.5",
     "expo-task-manager": "~58.0.15",
+    "expo-widgets": "~58.0.31",
     "react": "19.3.0",
     "react-dom": "19.3.0",
     "react-native": "0.88.1",
@@ -45,7 +50,11 @@
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
     "test:parser": "node --experimental-strip-types scripts/test-parser.mjs",
-    "lint": "expo lint"
+    "lint": "expo lint",
+    "test:db": "node --experimental-strip-types --import ./scripts/node-shims/register.mjs scripts/test-db.mjs",
+    "test": "npm run test:parser && npm run test:messages && npm run test:db && npm run test:ingest",
+    "test:messages": "node --experimental-strip-types scripts/test-messages.mjs",
+    "test:ingest": "node --experimental-strip-types --import ./scripts/node-shims/register.mjs scripts/test-ingest.mjs"
   },
   "private": true
 }

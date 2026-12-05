@@ -1,15 +1,26 @@
 import { router, Stack, useLocalSearchParams } from 'expo-router';
-import { useCallback, useMemo, useState } from 'react';
-import { SectionList, View } from 'react-native';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { BackHandler, SectionList, View } from 'react-native';
 import { AccountFilter } from '../../../components/AccountFilter';
 import { snack } from '../../../components/Snackbar';
 import { TxnRow } from '../../../components/TxnRow';
-import { Chip, Divider, Empty, Fab, HeaderButton, Money, Row, Segmented, T } from '../../../components/ui';
-import { listAccounts, listCategories, listTransactions, type TxnWithAccount } from '../../../db/database';
+import { Button, Chip, ChipRow, Divider, Empty, Fab, HeaderButton, Input, Money, Row, Segmented, T } from '../../../components/ui';
+import {
+  deleteTransactions,
+  getTransactions,
+  listAccounts,
+  listCategories,
+  listTags,
+  listTransactions,
+  restoreTransaction,
+  type TxnWithAccount,
+} from '../../../db/database';
+import { emitDataChanged } from '../../../store/events';
+import { setPicked } from '../../../store/selection';
 import { usePullToSync } from '../../../services/sync';
 import { useLoad } from '../../../store/useLoad';
 import { radius, spacing, useAppTheme } from '../../../theme';
-import { dayLabel, fmtDate } from '../../../utils/format';
+import { dayLabel, fmtDate, parseAmount } from '../../../utils/format';
 
 type DaySection = { title: string; net: number; data: TxnWithAccount[] };
 
@@ -18,8 +29,16 @@ const reportSync = (added: number) => snack(added ? `${added} new transaction${a
 
 export default function Transactions() {
   const { c } = useAppTheme();
-  const params = useLocalSearchParams<{ category?: string; from?: string; to?: string; accountId?: string }>();
+  const params = useLocalSearchParams<{ category?: string; from?: string; to?: string; accountId?: string; search?: string; tag?: string; review?: string }>();
   const [search, setSearch] = useState('');
+  const [selected, setSelected] = useState<Set<number>>(new Set());
+  const [amountOpen, setAmountOpen] = useState(false);
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [minText, setMinText] = useState('');
+  const [maxText, setMaxText] = useState('');
+  const minAmount = parseAmount(minText) ?? undefined;
+  const maxAmount = parseAmount(maxText) ?? undefined;
+  const selecting = selected.size > 0;
   const [dir, setDir] = useState<'all' | 'debit' | 'credit'>('all');
   const pull = usePullToSync(reportSync);
   // Filters that other screens can link to live in the route params.
@@ -27,20 +46,78 @@ export default function Transactions() {
   const category = params.category || undefined;
   const from = params.from ? Number(params.from) : undefined;
   const to = params.to ? Number(params.to) : undefined;
+  const linkedSearch = params.search || undefined;
+  const tag = params.tag || undefined;
+  const needsReview = params.review === '1';
+  const query = search.trim() || linkedSearch;
   const setAccountId = useCallback((id: number | null) => router.setParams({ accountId: id == null ? '' : String(id) }), []);
 
   const [data, , loaded] = useLoad(
     async () => {
-      const [accounts, txns, cats] = await Promise.all([
+      const [accounts, txns, cats, tags] = await Promise.all([
         listAccounts(),
-        listTransactions({ accountId, search: search.trim() || undefined, direction: dir === 'all' ? undefined : dir, category, from, to, limit: 1000 }),
+        listTransactions({
+          accountId,
+          search: query,
+          direction: dir === 'all' ? undefined : dir,
+          category,
+          from,
+          to,
+          tag,
+          needsReview,
+          minAmount,
+          maxAmount,
+          limit: 1000,
+        }),
         listCategories(),
+        listTags(),
       ]);
-      return { accounts, txns, icons: new Map(cats.map((x) => [x.name, x.icon])) };
+      return { accounts, txns, tags, icons: new Map(cats.map((x) => [x.name, x.icon])) };
     },
-    [accountId, search, dir, category, from, to],
-    { accounts: [], txns: [] as TxnWithAccount[], icons: new Map<string, string>() },
+    [accountId, query, dir, category, from, to, tag, needsReview, minAmount, maxAmount],
+    { accounts: [], txns: [] as TxnWithAccount[], tags: [] as string[], icons: new Map<string, string>() },
   );
+
+  const toggle = useCallback((id: number) => {
+    setSelected((cur) => {
+      const next = new Set(cur);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+  const clearSelection = useCallback(() => setSelected(new Set()), []);
+
+  // Android back leaves selection mode before leaving the screen.
+  useEffect(() => {
+    if (!selecting) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      clearSelection();
+      return true;
+    });
+    return () => sub.remove();
+  }, [selecting, clearSelection]);
+
+  const recategorise = () => {
+    setPicked([...selected]);
+    clearSelection();
+    router.push('/bulk-category');
+  };
+
+  const removeSelected = async () => {
+    const ids = [...selected];
+    const snapshot = await getTransactions(ids);
+    await deleteTransactions(ids);
+    clearSelection();
+    emitDataChanged();
+    snack(`${ids.length} transaction${ids.length > 1 ? 's' : ''} deleted`, {
+      label: 'Undo',
+      onPress: async () => {
+        for (const t of snapshot) await restoreTransaction(t);
+        emitDataChanged();
+      },
+    });
+  };
 
   const sections = useMemo(() => {
     const groups: DaySection[] = [];
@@ -84,11 +161,11 @@ export default function Transactions() {
           }}
         >
           {first ? null : <Divider />}
-          <TxnRow t={item} icon={data.icons.get(item.category)} />
+          <TxnRow t={item} icon={data.icons.get(item.category)} selecting={selecting} selected={selected.has(item.id)} onToggle={toggle} />
         </View>
       );
     },
-    [c.surface, data.icons],
+    [c.surface, data.icons, selecting, selected, toggle],
   );
 
   const renderSectionHeader = useCallback(
@@ -105,7 +182,7 @@ export default function Transactions() {
     [c.bg],
   );
 
-  const filtered = !!(category || from);
+  const filtered = !!(category || from || linkedSearch || tag || needsReview || minAmount != null || maxAmount != null);
   const header = (
     <View style={{ gap: spacing.md, paddingTop: spacing.sm }}>
       {data.accounts.length > 1 ? <AccountFilter accounts={data.accounts} value={accountId} onChange={setAccountId} /> : null}
@@ -118,8 +195,41 @@ export default function Transactions() {
           { label: 'Received', value: 'credit' },
         ]}
       />
-      {filtered ? (
+      <Row gap={spacing.sm} style={{ flexWrap: 'wrap' }}>
+        <Chip label="Needs review" icon={needsReview ? 'close' : 'alert-circle-outline'} selected={needsReview} onPress={() => router.setParams({ review: needsReview ? '' : '1' })} />
+        <Chip
+          label={minAmount != null || maxAmount != null ? `₹${minText || '0'} – ${maxText ? `₹${maxText}` : 'any'}` : 'Amount'}
+          icon="cash-outline"
+          selected={amountOpen || minAmount != null || maxAmount != null}
+          onPress={() => setAmountOpen((v) => !v)}
+        />
+        {data.tags.length ? (
+          <Chip label={tag ? `#${tag}` : 'Tags'} icon={tag ? 'close' : 'pricetag-outline'} selected={!!tag || tagsOpen} onPress={() => (tag ? router.setParams({ tag: '' }) : setTagsOpen((v) => !v))} />
+        ) : null}
+      </Row>
+      {amountOpen ? (
+        <Row gap={spacing.sm}>
+          <Input value={minText} onChangeText={setMinText} keyboardType="number-pad" placeholder="Min ₹" accessibilityLabel="Minimum amount" style={{ flex: 1, minHeight: 44, paddingVertical: spacing.xs }} />
+          <T variant="subhead">to</T>
+          <Input value={maxText} onChangeText={setMaxText} keyboardType="number-pad" placeholder="Max ₹" accessibilityLabel="Maximum amount" style={{ flex: 1, minHeight: 44, paddingVertical: spacing.xs }} />
+          {minText || maxText ? (
+            <Button title="Clear" variant="text" size="sm" onPress={() => { setMinText(''); setMaxText(''); }} />
+          ) : null}
+        </Row>
+      ) : null}
+      {tagsOpen && !tag ? (
+        <ChipRow<string | null>
+          value={null}
+          onChange={(v) => {
+            setTagsOpen(false);
+            router.setParams({ tag: v ?? '' });
+          }}
+          options={data.tags.map((x) => ({ label: `#${x}`, value: x }))}
+        />
+      ) : null}
+      {category || from || linkedSearch ? (
         <Row gap={spacing.sm} style={{ flexWrap: 'wrap' }}>
+          {linkedSearch ? <Chip label={`"${linkedSearch}"`} icon="close" selected onPress={() => router.setParams({ search: '' })} /> : null}
           {category ? <Chip label={category} icon="close" selected onPress={() => router.setParams({ category: '' })} /> : null}
           {from ? (
             <Chip
@@ -156,7 +266,11 @@ export default function Transactions() {
             textColor: c.label,
             hintTextColor: c.tertiaryLabel,
           },
-          headerRight: process.env.EXPO_OS === 'ios' ? () => <HeaderButton icon="add" onPress={addTxn} /> : undefined,
+          headerRight: selecting
+            ? () => <HeaderButton title="Cancel" onPress={clearSelection} />
+            : process.env.EXPO_OS === 'ios'
+              ? () => <HeaderButton icon="add" onPress={addTxn} />
+              : undefined,
         }}
       />
       <SectionList
@@ -184,7 +298,30 @@ export default function Transactions() {
           ) : undefined
         }
       />
-      <Fab onPress={addTxn} label="Add transaction" />
+      {selecting ? (
+        <Row
+          style={{
+            position: 'absolute',
+            left: spacing.lg,
+            right: spacing.lg,
+            bottom: spacing.lg,
+            backgroundColor: c.surface,
+            borderRadius: radius.lg,
+            paddingVertical: spacing.sm,
+            paddingHorizontal: spacing.lg,
+            boxShadow: '0 4px 16px rgba(0,0,0,0.18)',
+            justifyContent: 'space-between',
+          }}
+        >
+          <T variant="headline">{selected.size} selected</T>
+          <Row gap={spacing.xs}>
+            <Button title="Category" variant="tonal" size="sm" icon="pricetags-outline" onPress={recategorise} />
+            <Button title="Delete" variant="destructive" size="sm" icon="trash-outline" onPress={removeSelected} />
+          </Row>
+        </Row>
+      ) : (
+        <Fab onPress={addTxn} label="Add transaction" />
+      )}
     </View>
   );
 }

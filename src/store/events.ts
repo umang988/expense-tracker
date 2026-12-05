@@ -10,6 +10,14 @@ export function emitDataChanged() {
   listeners.forEach((l) => l());
 }
 
+/** Subscribe outside React (services). Returns an unsubscribe function. */
+export function onDataChanged(fn: Listener): () => void {
+  listeners.add(fn);
+  return () => {
+    listeners.delete(fn);
+  };
+}
+
 export function useDataVersion(): number {
   const [v, setV] = useState(version);
   useEffect(() => {

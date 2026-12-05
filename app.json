@@ -60,6 +60,43 @@
         {
           "faceIDPermission": "Allow $(PRODUCT_NAME) to use Face ID to unlock your expenses."
         }
+      ],
+      "expo-secure-store",
+      [
+        "expo-notifications",
+        {
+          "icon": "./assets/android-icon-monochrome.png",
+          "color": "#5B47C8"
+        }
+      ],
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "Allow $(PRODUCT_NAME) to attach receipt photos to your transactions.",
+          "cameraPermission": "Allow $(PRODUCT_NAME) to photograph receipts.",
+          "microphonePermission": false
+        }
+      ],
+      [
+        "expo-widgets",
+        {
+          "enableAndroid": true,
+          "widgets": [
+            {
+              "name": "SpendWidget",
+              "displayName": "Spending",
+              "description": "This month's and today's spending, and your budget",
+              "ios": null,
+              "android": {
+                "minWidth": 180,
+                "minHeight": 110,
+                "targetCellWidth": 3,
+                "targetCellHeight": 2,
+                "initialLayout": "./src/widgets/SpendWidget.tsx"
+              }
+            }
+          ]
+        }
       ]
     ],
     "scheme": "expensetracker",

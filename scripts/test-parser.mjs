@@ -1,5 +1,6 @@
 // Run: npm run test:parser   (Node 22.6+ strips TypeScript types natively)
 import { parseLenderReceipt, parseMessage } from '../src/services/parser.ts';
+import { reconcile } from '../src/utils/reconcile.ts';
 
 const cases = [
   // [sender, text, expected subset | null]
@@ -28,14 +29,14 @@ const cases = [
   ['AD-SBICRD', 'Rs.2,499.00 spent on your SBI Credit Card ending 5678 at AMAZON on 12/11/26.',
     { isDebitCard: false, isCreditCard: true }],
   // HDFC never says "debit card": only "BLOCK DC" vs "BLOCK CC" tells them apart.
-  ['VM-HDFCBK-S', 'Spent Rs.450 On HDFC Bank Card 4922 At SWIGGY On 2026-12-01:13:05:22. Not You? To Block+Reissue Call 18002586161/SMS BLOCK DC 4922 to 7308080808',
-    { amount: 450, direction: 'debit', bank: 'HDFC Bank', last4: '4922', isDebitCard: true, isCreditCard: false }],
-  ['VM-HDFCBK-S', 'Spent Rs.1,299 On HDFC Bank Card 5831 At AMAZON On 2026-12-02:20:11:09. Not You? To Block+Reissue Call 18002586161/SMS BLOCK CC 5831 to 7308080808',
-    { amount: 1299, direction: 'debit', bank: 'HDFC Bank', last4: '5831', isDebitCard: false, isCreditCard: true }],
+  ['VM-HDFCBK-S', 'Spent Rs.450 On HDFC Bank Card 2468 At SWIGGY On 2026-12-01:13:05:22. Not You? To Block+Reissue Call 18002586161/SMS BLOCK DC 2468 to 7308080808',
+    { amount: 450, direction: 'debit', bank: 'HDFC Bank', last4: '2468', isDebitCard: true, isCreditCard: false }],
+  ['VM-HDFCBK-S', 'Spent Rs.1,299 On HDFC Bank Card 1357 At AMAZON On 2026-12-02:20:11:09. Not You? To Block+Reissue Call 18002586161/SMS BLOCK CC 1357 to 7308080808',
+    { amount: 1299, direction: 'debit', bank: 'HDFC Bank', last4: '1357', isDebitCard: false, isCreditCard: true }],
   // Payment app: only the user's own UPI ID counts, never the shop's / other person's
   ['VM-HDFCBK-S', 'Sent Rs.500.00 From HDFC Bank A/C x1234 To swiggy@ybl On 01/12/26 Ref 433512345678',
     { merchant: 'swiggy@ybl', app: null }],
-  ['AX-AXISBK', 'Rs 250.00 debited from VPA umang99@okicici to merchant@paytm on 03-12-26. UPI Ref 4335. Not you? Call 18004195959',
+  ['AX-AXISBK', 'Rs 250.00 debited from VPA ravi99@okicici to merchant@paytm on 03-12-26. UPI Ref 4335. Not you? Call 18004195959',
     { amount: 250, direction: 'debit', merchant: 'merchant@paytm', app: 'Google Pay' }],
   ['JD-ICICIB', 'Your UPI ID 9876543210@ybl has been debited with Rs 120.00 for payment to chaiwala@okaxis. Ref 4321',
     { direction: 'debit', app: 'PhonePe' }],
@@ -45,8 +46,8 @@ const cases = [
     { direction: 'credit', app: null }],
   ['AD-SBIINB', 'Rs 300 debited from A/c XX1111 to shop@okicici. For queries write to care@hdfcbank.net', { app: null }],
   // Loan EMI by NACH mandate: the bank's alert is a debit to the lender
-  ['AX-HDFCBK-S', ' PAYMENT ALERT! \nINR 7200.00 deducted from HDFC Bank A/C No 1566 towards NAVI FINSERV LIMITED UMRN: HDFC7010801261010437',
-    { amount: 7200, direction: 'debit', bank: 'HDFC Bank', last4: '1566', merchant: 'NAVI FINSERV LIMITED', mode: 'Auto-debit', category: 'EMI' }],
+  ['AX-HDFCBK-S', ' PAYMENT ALERT! \nINR 7200.00 deducted from HDFC Bank A/C No 8642 towards NAVI FINSERV LIMITED UMRN: HDFC7000000000000001',
+    { amount: 7200, direction: 'debit', bank: 'HDFC Bank', last4: '8642', merchant: 'NAVI FINSERV LIMITED', mode: 'Auto-debit', category: 'EMI' }],
   // Must be rejected
   // The lender's receipt for that same EMI: not a credit, and the bank alert already records it
   ['VM-NAVIFN', 'Payment Successful: Advance EMI of Rs.7,200/- received towards Navi Finserv loan account 010016732131 for November 2026.', null],
@@ -67,7 +68,7 @@ if (receipt?.amount === 7200 && receipt.direction === 'debit') pass++;
 else console.log('FAIL: lender receipt', receipt);
 if (parseLenderReceipt('Payment of Rs 15,000.00 received towards your HDFC Bank Credit Card ending 1111 on 05-Dec-26.') === null) pass++;
 else console.log('FAIL: card payment read as lender receipt');
-if (parseLenderReceipt('INR 7200.00 deducted from HDFC Bank A/C No 1566 towards NAVI FINSERV LIMITED') === null) pass++;
+if (parseLenderReceipt('INR 7200.00 deducted from HDFC Bank A/C No 8642 towards NAVI FINSERV LIMITED') === null) pass++;
 else console.log('FAIL: bank debit read as lender receipt');
 
 // A UPI ID the user listed in Settings wins wherever it appears in the message.
@@ -88,5 +89,43 @@ for (const [sender, text, exp] of cases) {
     console.log('  got     ', got);
   }
 }
+function check(name, ok, info) {
+  total++;
+  if (ok) pass++;
+  else console.log('FAIL:', name, info ?? '');
+}
+
+// Balance kinds: an outstanding amount moves the other way to an available balance.
+check('available balance', parseMessage('INR 1,250.00 debited from A/c no. XX4321 on 02-12-26. Avl Bal- INR 8,450.00', 'AX-AXISBK')?.balanceKind === 'available');
+const owed = parseMessage('Rs.2,499.00 spent on your SBI Credit Card ending 5678 at AMAZON. Total outstanding Rs 12,000.00', 'AD-SBICRD');
+check('outstanding amount', owed?.balance === 12000 && owed?.balanceKind === 'outstanding', owed);
+
+// Reconciliation. Opening 1000; three debits, the bank reports the balance after each.
+const D = (id, date, amount, direction = 'debit') => ({ id, date, amount, direction });
+const txns = [D(1, 100, 200), D(2, 200, 300), D(3, 300, 100)];
+let r = reconcile(txns, [{ txnId: 1, balance: 800 }, { txnId: 2, balance: 500 }, { txnId: 3, balance: 400 }], 1000);
+check('clean account', r.gaps.length === 0 && r.openingDiff === 0 && r.latestDiff === 0, r);
+
+// Money spent between alerts 1 and 2 with no alert of its own (bank charges).
+r = reconcile(txns, [{ txnId: 1, balance: 800 }, { txnId: 2, balance: 450 }, { txnId: 3, balance: 350 }], 1000);
+check('missing debit', r.gaps.length === 1 && r.gaps[0].diff === -50 && r.gaps[0].key === '1-2' && r.latestDiff === -50, r);
+
+// Opening balance never set: everything is off by the same amount, no gaps.
+r = reconcile(txns, [{ txnId: 1, balance: 5800 }, { txnId: 3, balance: 5400 }], 0);
+check('opening difference', r.gaps.length === 0 && r.openingDiff === 6000, r);
+
+// Two payments at almost the same moment whose alerts came in the other order: alert 2 shows a
+// balance that already includes payment 3. That one checkpoint is dropped, not two gaps reported.
+r = reconcile(txns, [{ txnId: 1, balance: 800 }, { txnId: 2, balance: 400 }, { txnId: 3, balance: 400 }], 1000);
+check('out-of-order alert', r.gaps.length === 0 && r.points.length === 2, r);
+
+// A credit card's available limit: no limit set, so only gaps are checked.
+r = reconcile([D(1, 1, 500), D(2, 2, 1000, 'credit'), D(3, 3, 250)], [{ txnId: 1, balance: 49500 }, { txnId: 3, balance: 49250 }], null);
+check('card gap', r.gaps.length === 1 && r.gaps[0].diff === -1000 && r.openingDiff === null, r);
+
+// Record before copy: the first checkpoint for a transaction wins.
+r = reconcile(txns, [{ txnId: 1, balance: 800 }, { txnId: 1, balance: 9999 }], 1000);
+check('one checkpoint per transaction', r.points.length === 1 && r.points[0].balance === 800, r);
+
 console.log(`${pass}/${total} passed`);
 process.exit(pass === total ? 0 : 1);

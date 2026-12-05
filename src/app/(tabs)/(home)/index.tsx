@@ -6,9 +6,10 @@ import { AccountFilter, accountIcon } from '../../../components/AccountFilter';
 import { BarList, ColumnChart } from '../../../components/Charts';
 import { snack } from '../../../components/Snackbar';
 import { TxnRow } from '../../../components/TxnRow';
-import { Button, Empty, Fab, Group, HeaderButton, IconBubble, ListItem, Money, Row, Screen, Section, T } from '../../../components/ui';
+import { Button, Chip, Empty, Fab, Group, HeaderButton, IconBubble, ListItem, Money, ProgressBar, Row, Screen, Section, Segmented, T } from '../../../components/ui';
 import {
   accountSummaries,
+  budgetProgress,
   categoryBreakdown,
   listAccounts,
   listCategories,
@@ -16,12 +17,16 @@ import {
   listTransactions,
   monthlyExpense,
   nextDueDate,
+  TOTAL_BUDGET,
   totals,
 } from '../../../db/database';
+import { detectRecurring, periodInsights } from '../../../services/insights';
 import { usePullToSync } from '../../../services/sync';
 import { useLoad } from '../../../store/useLoad';
 import { spacing, useAppTheme } from '../../../theme';
-import { fmtDate, fmtMonth, monthRange, shortMonth } from '../../../utils/format';
+import { fmtDate, fmtMonth, money, monthRange, shortMonth } from '../../../utils/format';
+
+type Period = 'month' | '3m' | 'year';
 
 const addTxn = () => router.push('/transaction/new');
 
@@ -34,33 +39,49 @@ export default function Dashboard() {
   const now = new Date();
   const [accountId, setAccountId] = useState<number | null>(null);
   const [ym, setYm] = useState({ y: now.getFullYear(), m: now.getMonth() });
-  const [from, to] = monthRange(ym.y, ym.m);
+  const [period, setPeriod] = useState<Period>('month');
+  const [withTransfers, setWithTransfers] = useState(false);
+  const [from, to] =
+    period === 'month'
+      ? monthRange(ym.y, ym.m)
+      : period === '3m'
+        ? [new Date(now.getFullYear(), now.getMonth() - 2, 1).getTime(), monthRange(now.getFullYear(), now.getMonth())[1]]
+        : [new Date(now.getFullYear(), 0, 1).getTime(), new Date(now.getFullYear() + 1, 0, 1).getTime()];
   const pull = usePullToSync(reportSync);
 
   const load = async () => {
-    const [accounts, t, cats, monthly, recent, summaries, emis, categories] = await Promise.all([
+    const f = { accountId, from, to, includeTransfers: withTransfers };
+    const [accounts, t, cats, monthly, recent, summaries, emis, categories, budgets, insights, recurring] = await Promise.all([
       listAccounts(),
-      totals({ accountId, from, to }),
-      categoryBreakdown({ accountId, from, to }),
-      monthlyExpense(accountId, 6),
+      totals(f),
+      categoryBreakdown(f),
+      monthlyExpense(accountId, period === 'year' ? 12 : 6, withTransfers),
       listTransactions({ accountId, limit: 5 }),
       accountSummaries(),
       listEmis(),
       listCategories(),
+      period === 'month' && accountId == null ? budgetProgress(from, to) : Promise.resolve([]),
+      periodInsights(accountId, from, to, withTransfers),
+      detectRecurring(),
     ]);
-    return { accounts, t, cats, monthly, recent, summaries, emis, icons: new Map(categories.map((x) => [x.name, x.icon])) };
+    return {
+      accounts, t, cats, monthly, recent, summaries, emis, budgets, insights, recurring,
+      icons: new Map(categories.map((x) => [x.name, x.icon])),
+    };
   };
-  const [data] = useLoad(load, [accountId, from, to], null as Awaited<ReturnType<typeof load>> | null);
+  const [data] = useLoad(load, [accountId, from, to, period, withTransfers], null as Awaited<ReturnType<typeof load>> | null);
 
   const header = <Stack.Screen options={{ headerRight: process.env.EXPO_OS === 'ios' ? () => <HeaderButton icon="add" onPress={addTxn} /> : undefined }} />;
   if (!data) return <View style={{ flex: 1, backgroundColor: c.bg }}>{header}</View>;
 
-  const { accounts, t, cats, monthly, recent, summaries, emis, icons } = data;
+  const { accounts, t, cats, monthly, recent, summaries, emis, icons, budgets, insights, recurring } = data;
+  const recurringMonthly = recurring.reduce((sum, x) => sum + x.monthly, 0);
+  const periodName = period === 'month' ? fmtMonth(ym.y, ym.m) : period === '3m' ? 'the last 3 months' : String(now.getFullYear());
   const bankTotal = summaries.filter((s) => s.account.type !== 'credit_card').reduce((sum, s) => sum + (s.account.last_balance ?? s.computed), 0);
   const cards = summaries.filter((s) => s.account.type === 'credit_card');
   const cardDues = cards.reduce((sum, s) => sum + Math.max(0, s.computed), 0);
   const emiMonthly = emis.filter((e) => e.active && e.paid_before + e.paid_count < e.tenure_months).reduce((s, e) => s + e.emi_amount, 0);
-  const isCurrentMonth = ym.y === now.getFullYear() && ym.m === now.getMonth();
+  const isCurrentMonth = period !== 'month' || (ym.y === now.getFullYear() && ym.m === now.getMonth());
   const net = t.income - t.expense;
   const isNew = accounts.length === 0 && recent.length === 0;
 
@@ -74,23 +95,43 @@ export default function Dashboard() {
     <View style={{ flex: 1 }}>
       {header}
       <Screen refreshing={pull.refreshing} onRefresh={pull.onRefresh}>
-        {/* Hero: the month's spend, set like a ledger total */}
+        {!isNew ? (
+          <Segmented
+            value={period}
+            onChange={setPeriod}
+            options={[
+              { label: 'Month', value: 'month' },
+              { label: '3 months', value: '3m' },
+              { label: 'This year', value: 'year' },
+            ]}
+          />
+        ) : null}
+
+        {/* Hero: the period's spend, set like a ledger total */}
         <View style={{ gap: spacing.md }}>
           <Row style={{ justifyContent: 'space-between' }}>
-            <Pressable onPress={() => shiftMonth(-1)} hitSlop={16} accessibilityRole="button" accessibilityLabel="Previous month">
-              <Ionicons name="chevron-back" size={22} color={c.secondaryLabel} />
-            </Pressable>
-            <T variant="subhead">{isCurrentMonth ? `Spent so far in ${fmtMonth(ym.y, ym.m)}` : `Spent in ${fmtMonth(ym.y, ym.m)}`}</T>
-            <Pressable
-              onPress={() => shiftMonth(1)}
-              hitSlop={16}
-              disabled={isCurrentMonth}
-              accessibilityRole="button"
-              accessibilityLabel="Next month"
-              accessibilityState={{ disabled: isCurrentMonth }}
-            >
-              <Ionicons name="chevron-forward" size={22} color={isCurrentMonth ? c.separator : c.secondaryLabel} />
-            </Pressable>
+            {period === 'month' ? (
+              <Pressable onPress={() => shiftMonth(-1)} hitSlop={16} accessibilityRole="button" accessibilityLabel="Previous month">
+                <Ionicons name="chevron-back" size={22} color={c.secondaryLabel} />
+              </Pressable>
+            ) : (
+              <View style={{ width: 22 }} />
+            )}
+            <T variant="subhead">{isCurrentMonth ? `Spent so far in ${periodName}` : `Spent in ${periodName}`}</T>
+            {period === 'month' ? (
+              <Pressable
+                onPress={() => shiftMonth(1)}
+                hitSlop={16}
+                disabled={isCurrentMonth}
+                accessibilityRole="button"
+                accessibilityLabel="Next month"
+                accessibilityState={{ disabled: isCurrentMonth }}
+              >
+                <Ionicons name="chevron-forward" size={22} color={isCurrentMonth ? c.separator : c.secondaryLabel} />
+              </Pressable>
+            ) : (
+              <View style={{ width: 22 }} />
+            )}
           </Row>
           <View style={{ alignItems: 'center' }}>
             <Money value={t.expense} size="hero" weight="700" />
@@ -109,6 +150,78 @@ export default function Dashboard() {
         </View>
 
         {accounts.length > 1 ? <AccountFilter accounts={accounts} value={accountId} onChange={setAccountId} allLabel="All accounts" /> : null}
+        {!isNew ? (
+          <Row style={{ marginTop: -spacing.md }}>
+            <Chip
+              label="Include transfers"
+              icon={withTransfers ? undefined : 'swap-horizontal'}
+              selected={withTransfers}
+              onPress={() => setWithTransfers((v) => !v)}
+            />
+          </Row>
+        ) : null}
+
+        {insights.length ? (
+          <Group divided>
+            {insights.map((x) => (
+              <ListItem
+                key={x.text}
+                leading={
+                  <IconBubble
+                    name={x.icon}
+                    size={32}
+                    color={x.tone === 'bad' ? c.debit : x.tone === 'good' ? c.credit : c.onPrimaryContainer}
+                    bg={c.surfaceAlt}
+                  />
+                }
+                title={x.text}
+                onPress={
+                  x.category
+                    ? () => router.push({ pathname: '/transactions', params: { category: x.category, from: String(from), to: String(to) } })
+                    : x.txnId
+                      ? () => router.push(`/transaction/${x.txnId}`)
+                      : undefined
+                }
+              />
+            ))}
+          </Group>
+        ) : null}
+
+        {period === 'month' && accountId == null && !isNew ? (
+          <Section
+            title="Budgets"
+            action={
+              <Pressable onPress={() => router.push('/budgets')} hitSlop={12} accessibilityRole="link">
+                <T variant="subhead" role="primary" style={{ fontWeight: '600' }}>
+                  {budgets.length ? 'Edit' : 'Set up'}
+                </T>
+              </Pressable>
+            }
+          >
+            <Group>
+              {budgets.length ? (
+                budgets.slice(0, 5).map((b) => {
+                  const pct = b.spent / b.amount;
+                  return (
+                    <View key={b.category} style={{ gap: spacing.xs }}>
+                      <Row style={{ justifyContent: 'space-between' }}>
+                        <T numberOfLines={1} style={{ flex: 1 }}>
+                          {b.category === TOTAL_BUDGET ? 'All spending' : b.category}
+                        </T>
+                        <T variant="subhead" color={pct >= 1 ? c.debit : undefined} style={{ fontVariant: ['tabular-nums'] }}>
+                          {money(Math.round(b.spent))} / {money(b.amount)}
+                        </T>
+                      </Row>
+                      <ProgressBar value={pct} color={pct >= 1 ? c.debit : pct >= 0.8 ? c.warning : c.primary} />
+                    </View>
+                  );
+                })
+              ) : (
+                <T variant="subhead">Set a monthly limit for your spending or for a category, and get a heads-up at 80%.</T>
+              )}
+            </Group>
+          </Section>
+        ) : null}
 
         {isNew ? (
           <Group>
@@ -156,7 +269,7 @@ export default function Dashboard() {
                   onPress={(category) => router.push({ pathname: '/transactions', params: { category, from: String(from), to: String(to) } })}
                 />
               ) : (
-                <T variant="subhead">No spending recorded in {fmtMonth(ym.y, ym.m)}.</T>
+                <T variant="subhead">No spending recorded in {periodName}.</T>
               )}
             </Group>
           </Section>
@@ -168,6 +281,23 @@ export default function Dashboard() {
               <ColumnChart data={monthly.map((m) => ({ label: shortMonth(m.month), value: m.expense }))} />
             </Group>
           </Section>
+        ) : null}
+
+        {accountId == null && recurring.length ? (
+          <Group divided>
+            <ListItem
+              leading={<IconBubble name="repeat" size={36} />}
+              title="Recurring payments"
+              subtitle={`${recurring.length} found: ${recurring.slice(0, 3).map((x) => x.name).join(', ')}${recurring.length > 3 ? '…' : ''}`}
+              trailing={
+                <View style={{ alignItems: 'flex-end' }}>
+                  <Money value={recurringMonthly} />
+                  <T variant="caption">a month</T>
+                </View>
+              }
+              onPress={() => router.push('/recurring')}
+            />
+          </Group>
         ) : null}
 
         {accountId == null && cards.length ? (

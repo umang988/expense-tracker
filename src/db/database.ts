@@ -1,8 +1,9 @@
 import * as SQLite from 'expo-sqlite';
-import type { Account, Category, Direction, Emi, Transaction, TxnMessage } from '../types';
+import type { Account, Budget, Category, CategoryRule, Direction, Emi, Transaction, TxnMessage, TxnSplit } from '../types';
+import { merchantKey } from '../utils/merchant';
 
 const DB_NAME = 'expenses.db';
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 
 export const DEFAULT_CATEGORIES: Omit<Category, 'sort'>[] = [
   { name: 'Food & Dining', icon: 'restaurant', kind: 'expense' },
@@ -27,6 +28,7 @@ export const DEFAULT_CATEGORIES: Omit<Category, 'sort'>[] = [
   { name: 'Interest', icon: 'stats-chart', kind: 'income' },
   { name: 'Transfer', icon: 'swap-horizontal', kind: 'transfer' },
   { name: 'Credit Card Bill', icon: 'card', kind: 'transfer' },
+  { name: 'Owed to me', icon: 'people', kind: 'transfer' },
 ];
 
 /** Each imported transaction's own message, for data from before txn_sources (or old backups). */
@@ -165,7 +167,33 @@ async function migrate(db: SQLite.SQLiteDatabase) {
       ${BACKFILL_SOURCES}
     `);
   }
-  // Future migrations: `if (version < 4) { ... }`
+  if (version < 4) {
+    // Tags and receipt photos on transactions; budgets; merchant → category rules; splits.
+    // txn_splits has no foreign key, like txn_sources, so Undo after delete finds them again.
+    await db.execAsync(`
+      ALTER TABLE transactions ADD COLUMN tags TEXT;
+      ALTER TABLE transactions ADD COLUMN receipt TEXT;
+      CREATE TABLE IF NOT EXISTS budgets (
+        category TEXT PRIMARY KEY,
+        amount REAL NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS category_rules (
+        merchant_key TEXT PRIMARY KEY,
+        category TEXT NOT NULL,
+        merchant TEXT
+      );
+      CREATE TABLE IF NOT EXISTS txn_splits (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        txn_id INTEGER NOT NULL,
+        category TEXT NOT NULL,
+        amount REAL NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_split_txn ON txn_splits(txn_id);
+      INSERT OR IGNORE INTO categories (name, icon, kind, sort)
+        SELECT 'Owed to me', 'people', 'transfer', COALESCE(MAX(sort), 0) + 1 FROM categories;
+    `);
+  }
+  // Future migrations: `if (version < 5) { ... }`
   await db.execAsync(`PRAGMA user_version = ${SCHEMA_VERSION}`);
 }
 
@@ -342,6 +370,9 @@ export async function deleteCategory(name: string) {
   const db = await getDb();
   await db.withTransactionAsync(async () => {
     await db.runAsync("UPDATE transactions SET category = 'Other' WHERE category = ?", name);
+    await db.runAsync("UPDATE txn_splits SET category = 'Other' WHERE category = ?", name);
+    await db.runAsync('DELETE FROM budgets WHERE category = ?', name);
+    await db.runAsync('DELETE FROM category_rules WHERE category = ?', name);
     await db.runAsync('DELETE FROM categories WHERE name = ?', name);
   });
 }
@@ -357,21 +388,61 @@ export interface TxnFilter {
   search?: string;
   emiId?: number;
   limit?: number;
+  minAmount?: number;
+  maxAmount?: number;
+  /** Uncategorised ("Other") or not tied to an account. */
+  needsReview?: boolean;
+  tag?: string;
+  /** Totals only: count transfers and "left out" transactions too. */
+  includeTransfers?: boolean;
 }
 
-function buildWhere(f: TxnFilter): { sql: string; params: (string | number)[] } {
+/**
+ * Totals and breakdowns read from `t` = one row per *line*: a split transaction becomes one row
+ * per part (with that part's category and amount), any other transaction is one row.
+ */
+const LINES = `WITH t AS (
+  SELECT t0.id, t0.account_id, t0.date, t0.direction, t0.excluded, t0.merchant, t0.remark, t0.app, t0.raw,
+         t0.emi_id, t0.tags, t0.category AS txn_category,
+         COALESCE(s.category, t0.category) AS category, COALESCE(s.amount, t0.amount) AS amount
+  FROM transactions t0 LEFT JOIN txn_splits s ON s.txn_id = t0.id)`;
+
+/** Whether totals leave a line out: marked "not counted", or a transfer-kind category. */
+function countedSql(f: TxnFilter): string {
+  return f.includeTransfers ? '1 = 1' : "t.excluded = 0 AND COALESCE(c.kind, '') != 'transfer'";
+}
+
+export function normalizeTags(v: string | null | undefined): string | null {
+  const tags = [...new Set((v ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean))];
+  return tags.length ? tags.join(',') : null;
+}
+
+function buildWhere(f: TxnFilter, lines = false): { sql: string; params: (string | number)[] } {
   const w: string[] = [];
   const p: (string | number)[] = [];
   if (f.accountId != null) { w.push('t.account_id = ?'); p.push(f.accountId); }
   if (f.from != null) { w.push('t.date >= ?'); p.push(f.from); }
   if (f.to != null) { w.push('t.date < ?'); p.push(f.to); }
   if (f.direction) { w.push('t.direction = ?'); p.push(f.direction); }
-  if (f.category) { w.push('t.category = ?'); p.push(f.category); }
+  if (f.category) {
+    // A split transaction shows up under each of its parts' categories.
+    if (lines) {
+      w.push('t.category = ?');
+      p.push(f.category);
+    } else {
+      w.push('(t.category = ? OR t.id IN (SELECT txn_id FROM txn_splits WHERE category = ?))');
+      p.push(f.category, f.category);
+    }
+  }
+  if (f.minAmount != null) { w.push('t.amount >= ?'); p.push(f.minAmount); }
+  if (f.maxAmount != null) { w.push('t.amount <= ?'); p.push(f.maxAmount); }
+  if (f.needsReview) w.push("(t.category = 'Other' OR t.account_id IS NULL)");
+  if (f.tag) { w.push("(',' || COALESCE(t.tags, '') || ',') LIKE ?"); p.push(`%,${f.tag.toLowerCase()},%`); }
   if (f.emiId != null) { w.push('t.emi_id = ?'); p.push(f.emiId); }
   if (f.search) {
     const s = `%${f.search}%`;
-    w.push('(t.merchant LIKE ? OR t.remark LIKE ? OR t.category LIKE ? OR t.app LIKE ? OR t.raw LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)');
-    p.push(s, s, s, s, s, s);
+    w.push('(t.merchant LIKE ? OR t.remark LIKE ? OR t.category LIKE ? OR t.app LIKE ? OR t.raw LIKE ? OR t.tags LIKE ? OR CAST(t.amount AS TEXT) LIKE ?)');
+    p.push(s, s, s, s, s, s, s);
   }
   return { sql: w.length ? 'WHERE ' + w.join(' AND ') : '', params: p };
 }
@@ -394,23 +465,154 @@ export async function getTransaction(id: number): Promise<Transaction | null> {
   return db.getFirstAsync<Transaction>('SELECT * FROM transactions WHERE id = ?', id);
 }
 
-export type TxnInput = Omit<Transaction, 'id' | 'created_at'>;
+/** tags / receipt left out (undefined) keep what is stored; null clears them. */
+export type TxnInput = Omit<Transaction, 'id' | 'created_at' | 'tags' | 'receipt'> & { tags?: string | null; receipt?: string | null };
 
 export async function saveTransaction(t: TxnInput, id?: number): Promise<number> {
   const db = await getDb();
+  const tags = t.tags === undefined ? undefined : normalizeTags(t.tags);
   if (id) {
     await db.runAsync(
       `UPDATE transactions SET account_id=?, amount=?, direction=?, category=?, mode=?, merchant=?, app=?, remark=?, date=?, emi_id=?, excluded=? WHERE id=?`,
       t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.app, t.remark, t.date, t.emi_id, t.excluded, id,
     );
+    if (tags !== undefined) await db.runAsync('UPDATE transactions SET tags = ? WHERE id = ?', tags, id);
+    if (t.receipt !== undefined) await db.runAsync('UPDATE transactions SET receipt = ? WHERE id = ?', t.receipt, id);
     return id;
   }
   const r = await db.runAsync(
-    `INSERT INTO transactions (account_id, amount, direction, category, mode, merchant, app, remark, date, source, ref_id, raw, emi_id, excluded, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.app, t.remark, t.date, t.source, t.ref_id, t.raw, t.emi_id, t.excluded, Date.now(),
+    `INSERT INTO transactions (account_id, amount, direction, category, mode, merchant, app, remark, date, source, ref_id, raw, emi_id, excluded, tags, receipt, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    t.account_id, t.amount, t.direction, t.category, t.mode, t.merchant, t.app, t.remark, t.date, t.source, t.ref_id, t.raw, t.emi_id, t.excluded,
+    tags ?? null, t.receipt ?? null, Date.now(),
   );
   return r.lastInsertRowId;
+}
+
+// ---------- bulk edits ----------
+
+export async function getTransactions(ids: number[]): Promise<Transaction[]> {
+  if (!ids.length) return [];
+  const db = await getDb();
+  return db.getAllAsync<Transaction>(`SELECT * FROM transactions WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids);
+}
+
+/** Recategorise several transactions at once. Split transactions keep their parts. */
+export async function setCategoryFor(ids: number[], category: string, excluded: boolean) {
+  if (!ids.length) return;
+  const db = await getDb();
+  await db.runAsync(
+    `UPDATE transactions SET category = ?, excluded = CASE WHEN ? THEN 1 ELSE excluded END WHERE id IN (${ids.map(() => '?').join(',')})`,
+    category, excluded ? 1 : 0, ...ids,
+  );
+}
+
+/** Put back categories and "left out" flags exactly as they were (Undo of a bulk edit). */
+export async function restoreCategories(rows: Pick<Transaction, 'id' | 'category' | 'excluded'>[]) {
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    for (const r of rows) await db.runAsync('UPDATE transactions SET category = ?, excluded = ? WHERE id = ?', r.category, r.excluded, r.id);
+  });
+}
+
+export async function deleteTransactions(ids: number[]) {
+  for (const id of ids) await deleteTransaction(id);
+}
+
+// ---------- splits ----------
+
+export async function listSplits(txnId: number): Promise<TxnSplit[]> {
+  const db = await getDb();
+  return db.getAllAsync<TxnSplit>('SELECT * FROM txn_splits WHERE txn_id = ? ORDER BY id', txnId);
+}
+
+/** Replace a transaction's parts. An empty list un-splits it. */
+export async function saveSplits(txnId: number, parts: { category: string; amount: number }[]) {
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM txn_splits WHERE txn_id = ?', txnId);
+    for (const x of parts) {
+      await db.runAsync('INSERT INTO txn_splits (txn_id, category, amount) VALUES (?, ?, ?)', txnId, x.category, x.amount);
+    }
+  });
+}
+
+// ---------- tags ----------
+
+/** Every tag in use, most used first. */
+export async function listTags(): Promise<string[]> {
+  const db = await getDb();
+  const rows = await db.getAllAsync<{ tags: string }>('SELECT tags FROM transactions WHERE tags IS NOT NULL');
+  const n = new Map<string, number>();
+  for (const r of rows) for (const t of r.tags.split(',')) if (t) n.set(t, (n.get(t) ?? 0) + 1);
+  return [...n.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
+}
+
+// ---------- budgets ----------
+
+export const TOTAL_BUDGET = '*';
+
+export async function listBudgets(): Promise<Budget[]> {
+  const db = await getDb();
+  return db.getAllAsync<Budget>('SELECT * FROM budgets ORDER BY category');
+}
+
+export async function setBudget(category: string, amount: number | null) {
+  const db = await getDb();
+  if (amount == null || amount <= 0) await db.runAsync('DELETE FROM budgets WHERE category = ?', category);
+  else await db.runAsync('INSERT OR REPLACE INTO budgets (category, amount) VALUES (?, ?)', category, amount);
+}
+
+export interface BudgetProgress extends Budget {
+  spent: number;
+}
+
+/** Each budget with what has been spent against it in [from, to). The overall budget comes first. */
+export async function budgetProgress(from: number, to: number): Promise<BudgetProgress[]> {
+  const [budgets, cats, t] = await Promise.all([listBudgets(), categoryBreakdown({ from, to }), totals({ from, to })]);
+  const spent = new Map(cats.map((x) => [x.category, x.total]));
+  return budgets
+    .map((b) => ({ ...b, spent: b.category === TOTAL_BUDGET ? t.expense : spent.get(b.category) ?? 0 }))
+    .sort((a, b) => (a.category === TOTAL_BUDGET ? -1 : b.category === TOTAL_BUDGET ? 1 : b.spent / b.amount - a.spent / a.amount));
+}
+
+// ---------- category rules ----------
+
+export async function listRules(): Promise<CategoryRule[]> {
+  const db = await getDb();
+  return db.getAllAsync<CategoryRule>('SELECT * FROM category_rules ORDER BY merchant_key');
+}
+
+/** The category a rule gives this merchant, if any. */
+export async function ruleCategoryFor(merchant: string | null | undefined): Promise<string | null> {
+  const key = merchantKey(merchant);
+  if (!key) return null;
+  const db = await getDb();
+  const r = await db.getFirstAsync<{ category: string }>('SELECT category FROM category_rules WHERE merchant_key = ?', key);
+  return r?.category ?? null;
+}
+
+/**
+ * Remember "this merchant → this category" and apply it to past payments to the same merchant
+ * (split transactions are left alone). Returns how many past transactions changed.
+ */
+export async function saveRule(merchant: string, category: string, excluded: boolean): Promise<number> {
+  const key = merchantKey(merchant);
+  if (!key) return 0;
+  const db = await getDb();
+  await db.runAsync('INSERT OR REPLACE INTO category_rules (merchant_key, category, merchant) VALUES (?, ?, ?)', key, category, merchant);
+  const rows = await db.getAllAsync<{ id: number; merchant: string }>(
+    'SELECT id, merchant FROM transactions WHERE merchant IS NOT NULL AND category != ? AND id NOT IN (SELECT txn_id FROM txn_splits)',
+    category,
+  );
+  const ids = rows.filter((r) => merchantKey(r.merchant) === key).map((r) => r.id);
+  await setCategoryFor(ids, category, excluded);
+  return ids.length;
+}
+
+export async function deleteRule(key: string) {
+  const db = await getDb();
+  await db.runAsync('DELETE FROM category_rules WHERE merchant_key = ?', key);
 }
 
 /** Put back a transaction exactly as it was (Undo after delete). */
@@ -598,13 +800,13 @@ export interface Totals { income: number; expense: number }
 
 export async function totals(f: TxnFilter): Promise<Totals> {
   const db = await getDb();
-  const { sql, params } = buildWhere(f);
+  const { sql, params } = buildWhere(f, true);
   const r = await db.getFirstAsync<{ income: number | null; expense: number | null }>(
-    `SELECT
+    `${LINES} SELECT
        SUM(CASE WHEN t.direction='credit' THEN t.amount ELSE 0 END) AS income,
        SUM(CASE WHEN t.direction='debit' THEN t.amount ELSE 0 END) AS expense
-     FROM transactions t LEFT JOIN categories c ON c.name = t.category
-     ${sql ? sql + ' AND' : 'WHERE'} t.excluded = 0 AND COALESCE(c.kind, '') != 'transfer'`,
+     FROM t LEFT JOIN categories c ON c.name = t.category
+     ${sql ? sql + ' AND' : 'WHERE'} ${countedSql(f)}`,
     ...params,
   );
   return { income: r?.income ?? 0, expense: r?.expense ?? 0 };
@@ -612,24 +814,47 @@ export async function totals(f: TxnFilter): Promise<Totals> {
 
 export async function categoryBreakdown(f: TxnFilter): Promise<{ category: string; icon: string | null; total: number; n: number }[]> {
   const db = await getDb();
-  const { sql, params } = buildWhere({ ...f, direction: 'debit' });
+  const { sql, params } = buildWhere({ ...f, direction: 'debit' }, true);
   return db.getAllAsync(
-    `SELECT t.category AS category, c.icon AS icon, SUM(t.amount) AS total, COUNT(*) AS n
-     FROM transactions t LEFT JOIN categories c ON c.name = t.category
-     ${sql} AND t.excluded = 0 AND COALESCE(c.kind, '') != 'transfer'
+    `${LINES} SELECT t.category AS category, c.icon AS icon, SUM(t.amount) AS total, COUNT(*) AS n
+     FROM t LEFT JOIN categories c ON c.name = t.category
+     ${sql} AND ${countedSql(f)}
      GROUP BY t.category ORDER BY total DESC`,
     ...params,
   );
 }
 
-export async function monthlyExpense(accountId: number | null, months: number): Promise<{ year: number; month: number; expense: number; income: number }[]> {
+/** The biggest counted payments in a range. */
+export async function biggestExpenses(f: TxnFilter, limit = 1): Promise<{ id: number; merchant: string | null; category: string; amount: number; date: number }[]> {
+  const db = await getDb();
+  const { sql, params } = buildWhere({ ...f, direction: 'debit' }, true);
+  return db.getAllAsync(
+    `${LINES} SELECT t.id, t.merchant, t.txn_category AS category, SUM(t.amount) AS amount, t.date
+     FROM t LEFT JOIN categories c ON c.name = t.category
+     ${sql} AND ${countedSql(f)} GROUP BY t.id ORDER BY amount DESC LIMIT ?`,
+    ...params, limit,
+  );
+}
+
+/** Debit transactions with a merchant since `from`, oldest first, for finding repeat payments. */
+export async function merchantDebits(from: number): Promise<{ id: number; merchant: string; amount: number; date: number; category: string }[]> {
+  const db = await getDb();
+  return db.getAllAsync(
+    `SELECT t.id, t.merchant, t.amount, t.date, t.category FROM transactions t LEFT JOIN categories c ON c.name = t.category
+     WHERE t.direction = 'debit' AND t.merchant IS NOT NULL AND t.date >= ? AND t.excluded = 0 AND COALESCE(c.kind, '') != 'transfer'
+     ORDER BY t.date`,
+    from,
+  );
+}
+
+export async function monthlyExpense(accountId: number | null, months: number, includeTransfers = false): Promise<{ year: number; month: number; expense: number; income: number }[]> {
   const now = new Date();
   const out: { year: number; month: number; expense: number; income: number }[] = [];
   for (let i = months - 1; i >= 0; i--) {
     const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
     const from = d.getTime();
     const to = new Date(d.getFullYear(), d.getMonth() + 1, 1).getTime();
-    const t = await totals({ accountId, from, to });
+    const t = await totals({ accountId, from, to, includeTransfers });
     out.push({ year: d.getFullYear(), month: d.getMonth(), expense: t.expense, income: t.income });
   }
   return out;
@@ -695,10 +920,14 @@ export interface DbDump {
   settings: { key: string; value: string | null }[];
   /** Absent in backups made before messages were kept per transaction. */
   txn_sources?: TxnMessage[];
+  /** Absent in backups made before budgets, rules and splits. */
+  budgets?: Budget[];
+  category_rules?: CategoryRule[];
+  txn_splits?: TxnSplit[];
 }
 
 /** Settings that are device-specific and should not travel in a backup. */
-const LOCAL_ONLY_SETTINGS = ['lastSmsSync', 'lastGmailSync', 'gmailEmail'];
+const LOCAL_ONLY_SETTINGS = ['lastSmsSync', 'lastGmailSync', 'gmailEmail', 'importFloor', 'autoBackupDir', 'lastAutoBackup', 'autoBackup'];
 
 export async function dumpAll(): Promise<DbDump> {
   const db = await getDb();
@@ -708,6 +937,9 @@ export async function dumpAll(): Promise<DbDump> {
     categories: await db.getAllAsync<Category>('SELECT * FROM categories'),
     emis: await db.getAllAsync<Emi>('SELECT * FROM emis'),
     txn_sources: await db.getAllAsync<TxnMessage>('SELECT * FROM txn_sources'),
+    budgets: await db.getAllAsync<Budget>('SELECT * FROM budgets'),
+    category_rules: await db.getAllAsync<CategoryRule>('SELECT * FROM category_rules'),
+    txn_splits: await db.getAllAsync<TxnSplit>('SELECT * FROM txn_splits'),
     settings: (await db.getAllAsync<{ key: string; value: string | null }>('SELECT * FROM settings')).filter(
       (s) => !LOCAL_ONLY_SETTINGS.includes(s.key),
     ),
@@ -726,10 +958,13 @@ function insertRow(db: SQLite.SQLiteDatabase, table: string, row: object, mode: 
 const COLUMNS: Record<keyof DbDump, string[]> = {
   accounts: ['id', 'name', 'type', 'bank', 'last4', 'color', 'opening_balance', 'credit_limit', 'billing_day', 'due_day', 'last_balance', 'last_balance_at', 'archived', 'created_at'],
   emis: ['id', 'name', 'lender', 'account_id', 'principal', 'emi_amount', 'interest_rate', 'start_date', 'tenure_months', 'paid_before', 'active', 'notes', 'created_at'],
-  transactions: ['id', 'account_id', 'amount', 'direction', 'category', 'mode', 'merchant', 'app', 'remark', 'date', 'source', 'ref_id', 'raw', 'emi_id', 'excluded', 'created_at'],
+  transactions: ['id', 'account_id', 'amount', 'direction', 'category', 'mode', 'merchant', 'app', 'remark', 'date', 'source', 'ref_id', 'raw', 'emi_id', 'excluded', 'tags', 'receipt', 'created_at'],
   categories: ['name', 'icon', 'kind', 'sort'],
   settings: ['key', 'value'],
   txn_sources: ['ref', 'txn_id', 'channel', 'role', 'sender', 'raw', 'date', 'amount', 'direction'],
+  budgets: ['category', 'amount'],
+  category_rules: ['merchant_key', 'category', 'merchant'],
+  txn_splits: ['id', 'txn_id', 'category', 'amount'],
 };
 
 function pick(row: any, cols: string[]) {
@@ -748,9 +983,9 @@ export async function restoreAll(d: DbDump, mode: 'replace' | 'merge'): Promise<
   let added = 0;
   await db.withTransactionAsync(async () => {
     if (mode === 'replace') {
-      await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM categories; DELETE FROM txn_sources;');
+      await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM categories; DELETE FROM txn_sources; DELETE FROM budgets; DELETE FROM category_rules; DELETE FROM txn_splits;');
       await db.runAsync(`DELETE FROM settings WHERE key NOT IN (${LOCAL_ONLY_SETTINGS.map(() => '?').join(',')})`, ...LOCAL_ONLY_SETTINGS);
-      for (const table of ['categories', 'settings', 'accounts', 'emis', 'transactions', 'txn_sources'] as (keyof DbDump)[]) {
+      for (const table of ['categories', 'settings', 'accounts', 'emis', 'transactions', 'txn_sources', 'budgets', 'category_rules', 'txn_splits'] as (keyof DbDump)[]) {
         for (const r of (d[table] ?? []) as object[]) {
           await insertRow(db, table, pick(r, COLUMNS[table]), 'OR REPLACE');
           if (table === 'transactions') added++;
@@ -814,13 +1049,46 @@ export async function restoreAll(d: DbDump, mode: 'replace' | 'merge'): Promise<
       if (txnId === undefined) continue;
       await insertRow(db, 'txn_sources', { ...pick(s, COLUMNS.txn_sources), txn_id: txnId }, 'OR IGNORE');
     }
+    // Parts of transactions that were added just now (not ones that were already here).
+    const split = new Set((await db.getAllAsync<{ txn_id: number }>('SELECT DISTINCT txn_id FROM txn_splits')).map((r) => r.txn_id));
+    for (const x of d.txn_splits ?? []) {
+      const txnId = txnMap.get(x.txn_id);
+      if (txnId == null || split.has(txnId)) continue;
+      await db.runAsync('INSERT INTO txn_splits (txn_id, category, amount) VALUES (?, ?, ?)', txnId, x.category, x.amount);
+    }
+    for (const b of d.budgets ?? []) await insertRow(db, 'budgets', pick(b, COLUMNS.budgets), 'OR IGNORE');
+    for (const r of d.category_rules ?? []) await insertRow(db, 'category_rules', pick(r, COLUMNS.category_rules), 'OR IGNORE');
     await db.execAsync(BACKFILL_SOURCES);
   });
   return { added };
 }
 
+/** Messages dated before this (ms) are never imported: set when data is cleared, so old SMS/emails stay gone. */
+export async function getImportFloor(): Promise<number> {
+  return Number(await getSetting('importFloor')) || 0;
+}
+
+/** Start importing afresh from now: older messages are skipped and sync cursors resume from here. */
+async function startImportFromNow(db: SQLite.SQLiteDatabase) {
+  const now = String(Date.now());
+  for (const key of ['importFloor', 'lastSmsSync', 'lastGmailSync']) {
+    await db.runAsync('INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)', key, now);
+  }
+}
+
+/** Erase transactions (and the messages behind them) but keep accounts, EMIs and settings. */
+export async function clearTransactions() {
+  const db = await getDb();
+  await db.withTransactionAsync(async () => {
+    await db.execAsync('DELETE FROM transactions; DELETE FROM ignored_refs; DELETE FROM app_hints; DELETE FROM txn_sources; DELETE FROM txn_splits;');
+    await startImportFromNow(db);
+  });
+}
+
 export async function wipeAll() {
   const db = await getDb();
-  await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM ignored_refs; DELETE FROM app_hints; DELETE FROM txn_sources;');
-  await db.runAsync("DELETE FROM settings WHERE key IN ('lastSmsSync', 'lastGmailSync')");
+  await db.withTransactionAsync(async () => {
+    await db.execAsync('DELETE FROM transactions; DELETE FROM emis; DELETE FROM accounts; DELETE FROM ignored_refs; DELETE FROM app_hints; DELETE FROM txn_sources; DELETE FROM txn_splits; DELETE FROM budgets; DELETE FROM category_rules;');
+    await startImportFromNow(db);
+  });
 }
